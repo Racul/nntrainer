@@ -559,6 +559,11 @@ static inline void compute_fp16vcache_transposed_int8(
 
 namespace causallm {
 
+ESKRegistry &eskRegistry() {
+  static ESKRegistry registry;
+  return registry;
+}
+
 /**
  * @brief Whether this pack asked for the prefill K rotation to be drained
  * (nntr_config.json "prefill_kv_drain", default false). Set once at model
@@ -1313,6 +1318,21 @@ void MHACoreLayer::ensure_rope_flat_lut() {
  */
 void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
                               bool training) {
+  // input 3 is the external key cache (5-input mode)
+  if (esk_.enabled() &&
+      (training || !use_external_cache || !is_causal || use_sink ||
+       skip_prefill || local_window_size != UINT_MAX || kv_ring_cap ||
+       kv_int8 || is_kv_ohwi_enabled() || mha_device_attention_on() ||
+       attn_logit_softcapping != 0.0f ||
+       context.getInput(INOUT_INDEX::QUERY).batch() != 1 ||
+       context.getInput(INOUT_INDEX::QUERY).getDataType() !=
+         nntrainer::Tdatatype::FP32 ||
+       context.getInput(3).getDim().getDataTypeSize() != sizeof(uint16_t)))
+    throw std::invalid_argument(
+      "EarlySelectKV requires batch-one causal CPU inference with an external "
+      "half-precision cache and FP32 queries, without sinks, sliding windows, "
+      "rings, int8 or OHWI KV, softcapping or skipped prefill");
+
   if (!use_external_cache) {
     // 3/4-input (internal KV cache) mode: full-sequence self-attention.
     //
@@ -1375,6 +1395,7 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
                              : (unsigned int)query.height();
   unsigned int from = cache_index;
   unsigned int to = cache_index + step_size;
+  esk_.checkStep(from, step_size, cache_key.height(), max_position_embeddings);
 
   auto get_step_dim = [step_size](const ml::train::TensorDim &dim) {
     auto step_dim = dim;
@@ -1426,6 +1447,9 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
       host_io.add(output_step, /*read_only=*/false);
 #endif
 #if ENABLE_FP16 && defined(__ANDROID__)
+      if (esk_.enabled())
+        throw std::invalid_argument(
+          "EarlySelectKV does not support the FP16 Android attention arm");
       nntrainer::TensorDim Q_step_dim = query_step_dim;
       nntrainer::TensorDim K_step_dim = key_step_dim;
       nntrainer::TensorDim V_step_dim = value_step_dim;
@@ -1468,6 +1492,12 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
           cache_key, cache_value, cache_key_dim, cache_key_step_dim,
           cache_value_dim, cache_value_step_dim);
       }
+      // query_step holds the rotated queries (RoPE is applied in place); the
+      // prefill attention already read the full prompt.
+      esk_.afterPrefill(query_step, cache_key, cache_value,
+                        static_cast<unsigned int>(num_heads_Q),
+                        static_cast<unsigned int>(num_heads_KV),
+                        static_cast<unsigned int>(head_dim), from, step_size);
 #endif
     } else {
       one_batch_incremental_forwarding(
@@ -1480,6 +1510,60 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
   cache_index += step_size;
 }
 
+void MHACoreLayer::esk_route_decode(nntrainer::Tensor &query_step,
+                                    nntrainer::Tensor &b_cached_key,
+                                    nntrainer::Tensor &b_cached_value,
+                                    const ml::train::TensorDim &cached_key_dim,
+                                    unsigned int &cache_from,
+                                    unsigned int &cache_to) {
+  const causallm::ESKConfig &cfg = esk_.config();
+  if (!cfg.routes())
+    return;
+  causallm::ESKRegistry &reg = causallm::eskRegistry();
+  const unsigned int layer = esk_.layer();
+  const size_t width_q = num_heads_Q * head_dim;
+  const float *real_q = query_step.getData<float>();
+  // a proxy is valid for this position only; rotate it like the real query
+  auto rotate = [&](const causallm::ESKProxySlot &slot,
+                    std::vector<float> &buf) -> const float * {
+    if (slot.position != static_cast<long long>(cache_index) ||
+        slot.q.size() != width_q)
+      return nullptr;
+    buf = slot.q;
+    nntrainer::TensorDim dim(1, 1, 1, static_cast<unsigned int>(width_q));
+    nntrainer::Tensor t = nntrainer::Tensor::Map<float>(
+      buf.data(), buf.size() * sizeof(float), dim);
+    apply_rotary_emb_tensor_v2(t, t, head_dim, cache_index, true);
+    return buf.data();
+  };
+  const float *routing = nullptr, *fid_in = nullptr, *fid_mid = nullptr;
+  if (cfg.mode == causallm::ESKMode::RocketKV) {
+    routing = real_q;
+  } else if (layer < reg.layers.size()) {
+    routing = rotate(reg.layers[layer].route, esk_route_q_);
+    if (cfg.fidelity) {
+      fid_in = rotate(reg.layers[layer].in, esk_in_q_);
+      fid_mid = rotate(reg.layers[layer].mid, esk_mid_q_);
+    }
+  }
+  const unsigned int count = esk_.routeDecode(
+    real_q, routing, fid_in, fid_mid, b_cached_key.getData<uint16_t>(),
+    b_cached_value.getData<uint16_t>(), cache_from);
+  if (!count)
+    return;
+  ml::train::TensorDim dim = cached_key_dim;
+  dim.batch(1);
+  dim.height(count);
+  const unsigned int bytes =
+    static_cast<unsigned int>(dim.getDataLen() * sizeof(uint16_t));
+  b_cached_key =
+    nntrainer::Tensor::Map<uint16_t>(esk_.scratchKey(), bytes, dim);
+  b_cached_value =
+    nntrainer::Tensor::Map<uint16_t>(esk_.scratchValue(), bytes, dim);
+  cache_from = count - 1; // the single query sees every gathered row
+  cache_to = count;
+}
+
 /**
  * @note This incremental_forwarding method is invoked for inference mode.
  *       It processes the step rows [_from, _to), one row (decode) or
@@ -1490,6 +1574,9 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
 void MHACoreLayer::incremental_forwarding(nntrainer::RunLayerContext &context,
                                           unsigned int _from, unsigned int _to,
                                           bool training) {
+  if (esk_.enabled() && (!use_external_cache || _to <= _from))
+    throw std::invalid_argument(
+      "EarlySelectKV requires external KV cache steps");
   // External KV cache path: from/to are interpreted as the absolute write
   // position; route through forwarding() which reads cache_key/cache_value
   // from input slots 3/4. forwarding() advances cache_index internally.
@@ -3200,7 +3287,9 @@ void MHACoreLayer::one_batch_incremental_forwarding(
 
   /// @todo replace step_size into input height
   unsigned int step_size = to - from;
-  unsigned int cache_from = cache_index;
+  // Physical rows: identical to cache_index unless EarlySelectKV compacted
+  // the prompt rows.
+  unsigned int cache_from = static_cast<unsigned int>(cacheRow(cache_index));
   unsigned int cache_to = cache_from + step_size;
 
   // NNTR_KVHASH: hash this layer's SVM K/V cache so two runs of
@@ -3570,6 +3659,12 @@ void MHACoreLayer::one_batch_incremental_forwarding(
   }
   nntrainer::Tensor b_cached_value = cache_value.getSharedDataTensor(
     cached_value_dim, batch * cache_value_dim.getFeatureLen(), true);
+
+  // [EarlySelectKV] decode: route over the page summary (real query, or the
+  // proxy built from an earlier layer) and attend to the gathered rows only.
+  if (esk_.enabled() && step_size == 1)
+    esk_route_decode(query_step, b_cached_key, b_cached_value, cached_key_dim,
+                     cache_from, cache_to);
 
   unsigned int gqa_size = num_heads_Q / num_heads_KV;
 
@@ -6163,9 +6258,12 @@ void MHACoreLayer::setProperty(const std::vector<std::string> &values) {
   for (const auto &value : values) {
     std::string key;
     std::string parsed_value;
-    if (nntrainer::getKeyValue(value, key, parsed_value) == ML_ERROR_NONE &&
-        key == "cache_index") {
+    const bool parsed =
+      nntrainer::getKeyValue(value, key, parsed_value) == ML_ERROR_NONE;
+    if (parsed && key == "cache_index") {
       setCacheIndex(static_cast<unsigned int>(std::stoul(parsed_value)));
+    } else if (parsed && esk_.consumeProperty(key, parsed_value)) {
+      continue;
     } else {
       props.push_back(value);
     }

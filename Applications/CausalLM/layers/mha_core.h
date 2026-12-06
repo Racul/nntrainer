@@ -37,6 +37,7 @@
 #include <acti_func.h>
 #include <common_properties.h>
 #include <cpu_backend.h>
+#include <earlyselectkv.h>
 #include <layer_impl.h>
 #include <limits.h>
 #include <util_simd.h>
@@ -388,6 +389,17 @@ public:
   WIN_EXPORT void forwarding(nntrainer::RunLayerContext &context,
                              bool training) override;
 
+  /**
+   * @brief EarlySelectKV decode routing of one step. When the layer routes,
+   * the cached K/V views are replaced by the gathered rows and the attended
+   * range becomes [0, count).
+   */
+  void esk_route_decode(nntrainer::Tensor &query_step,
+                        nntrainer::Tensor &b_cached_key,
+                        nntrainer::Tensor &b_cached_value,
+                        const ml::train::TensorDim &cached_key_dim,
+                        unsigned int &cache_from, unsigned int &cache_to);
+
   void one_batch_incremental_forwarding(
     const unsigned int batch, const unsigned int _from, const unsigned int from,
     const unsigned int to, nntrainer::Tensor &query_step,
@@ -521,6 +533,8 @@ private:
 
   float epsilon;            /** to avoid overflow */
   unsigned int cache_index; /** idx of kv cache */
+  causallm::ESKState esk_;  /** Optional EarlySelectKV of this layer. */
+  std::vector<float> esk_route_q_, esk_in_q_, esk_mid_q_; /** rotated proxies */
 
   /**
    * @brief Honor the LayerImpl `skip_prefill` property. Gemma4 KV-shared
@@ -577,7 +591,8 @@ private:
    * ring is off). Used ONLY for cache-storage row offsets: RoPE and the
    * causal/window masks keep the absolute position. */
   inline size_t cacheRow(size_t abs_pos) const {
-    return kv_ring_cap ? (abs_pos % (size_t)kv_ring_cap) : abs_pos;
+    return kv_ring_cap ? (abs_pos % (size_t)kv_ring_cap)
+                       : abs_pos - esk_.removed();
   }
   bool use_sink = false;
   float attn_logit_softcapping = 0.0f;
