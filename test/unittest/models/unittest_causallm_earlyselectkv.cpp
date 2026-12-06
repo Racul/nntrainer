@@ -820,3 +820,32 @@ TEST(ESKModelTest, FullRankLowRankMatchesExact) {
   EXPECT_NE(log.find("[EarlySelectKV] mode=es anchor=mid proxy=lowrank"),
             std::string::npos);
 }
+
+/**
+ * @brief The fidelity log does not change the tokens; it reports, per routed
+ * layer, masses in [0, 1] and the route equal to the configured anchor.
+ */
+TEST(ESKModelTest, FidelityLogKeepsOutput) {
+  const auto plain = runTinyQwen3("FidOff", {{"earlyselectkv", tinyEs()}});
+  std::string log;
+  const auto fid = runTinyQwen3(
+    "FidOn", {{"earlyselectkv", tinyEs({{"fidelity", true}})}}, &log);
+  EXPECT_EQ(fid, plain);
+  for (const char *layer : {"1", "2"}) {
+    const std::string prefix =
+      std::string("[EarlySelectKV] fidelity layer=") + layer;
+    ASSERT_EQ(logValue(log, prefix, "steps"), "6") << log;
+    for (const char *key : {"mass_real", "mass_route", "mass_in", "mass_mid",
+                            "overlap_route", "overlap_in", "overlap_mid"}) {
+      const double v = std::stod(logValue(log, prefix, key));
+      EXPECT_GE(v, 0.0) << key;
+      EXPECT_LE(v, 1.0 + 1e-6) << key;
+    }
+    // the route is the mid anchor
+    EXPECT_EQ(logValue(log, prefix, "mass_route"),
+              logValue(log, prefix, "mass_mid"));
+    EXPECT_EQ(logValue(log, prefix, "overlap_route"),
+              logValue(log, prefix, "overlap_mid"));
+  }
+  EXPECT_EQ(logValue(log, "[EarlySelectKV] fidelity layer=0", "steps"), "");
+}
