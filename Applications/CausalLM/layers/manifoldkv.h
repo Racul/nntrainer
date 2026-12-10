@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * @file manifoldkv.h
+ * @date 22 October 2026
  * @brief ManifoldKV Algorithms 1/2, arXiv:2602.08343v1.
+ * @author jm020827 <jmsmlove02@snu.ac.kr>
+ * @bug No known bugs except for NYI items
  */
 #ifndef __CAUSALLM_MANIFOLDKV_H__
 #define __CAUSALLM_MANIFOLDKV_H__

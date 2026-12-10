@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * @file compact_kv.h
+ * @date 22 October 2026
  * @brief Layer-owned, physically compact half-precision KV storage.
+ * @author jm020827 <jmsmlove02@snu.ac.kr>
+ * @bug No known bugs except for NYI items
  */
 #ifndef __CAUSALLM_COMPACT_KV_H__
 #define __CAUSALLM_COMPACT_KV_H__
