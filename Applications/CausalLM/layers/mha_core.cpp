@@ -1511,32 +1511,10 @@ void MHACoreLayer::esk_route_decode(nntrainer::Tensor &query_step,
                                     const ml::train::TensorDim &cached_key_dim,
                                     unsigned int &cache_from,
                                     unsigned int &cache_to) {
-  const causallm::ESKConfig &cfg = esk_.config();
-  causallm::ESKRegistry &reg = causallm::eskRegistry();
-  const unsigned int layer = esk_.layer();
-  const size_t width_q = num_heads_Q * head_dim;
-  const float *real_q = query_step.getData<float>();
-  // a proxy is valid for this position only; rotate it like the real query
-  auto rotate = [&](const causallm::ESKProxySlot &slot,
-                    std::vector<float> &buf) -> const float * {
-    if (slot.position != static_cast<long long>(cache_index) ||
-        slot.q.size() != width_q)
-      return nullptr;
-    buf = slot.q;
-    nntrainer::TensorDim dim(1, 1, 1, static_cast<unsigned int>(width_q));
-    nntrainer::Tensor t = nntrainer::Tensor::Map<float>(
-      buf.data(), buf.size() * sizeof(float), dim);
-    apply_rotary_emb_tensor_v2(t, t, head_dim, cache_index, true);
-    return buf.data();
-  };
-  const float *routing = nullptr;
-  if (cfg.mode == causallm::ESKMode::RocketKV)
-    routing = real_q;
-  else if (layer < reg.layers.size())
-    routing = rotate(reg.layers[layer].route, esk_route_q_);
-  const unsigned int count =
-    esk_.routeDecode(routing, b_cached_key.getData<uint16_t>(),
-                     b_cached_value.getData<uint16_t>(), cache_from);
+  // route with this step's rotated query
+  const unsigned int count = esk_.routeDecode(
+    query_step.getData<float>(), b_cached_key.getData<uint16_t>(),
+    b_cached_value.getData<uint16_t>(), cache_from);
   if (!count)
     return;
   ml::train::TensorDim dim = cached_key_dim;

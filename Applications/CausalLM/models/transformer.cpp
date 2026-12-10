@@ -834,15 +834,6 @@ Tensor Transformer::createTransformerDecoderBlock(const int layer_id,
      withKey("engine", causallm_engine())}));
   Tensor residual = decoder_add({input, att_out});
 
-  if (ESK_TAPS) {
-    LayerHandle tap_mid(createLayer(
-      "esk_tap",
-      {withKey("name", "layer" + std::to_string(layer_id) + "_esk_mid"),
-       withKey("esk_layer", std::to_string(layer_id)),
-       withKey("engine", causallm_engine())}));
-    residual = tap_mid(residual);
-  }
-
   LayerHandle ffn_norm(createLayer(
     "rms_norm",
     {withKey("name", "layer" + std::to_string(layer_id) + "_ffn_norm"),
@@ -1057,7 +1048,6 @@ void Transformer::registerCustomLayers() {
   // backend-neutral nntrainer::SwiGLULayer).
   tryRegister("cpu", nntrainer::createLayer<causallm::RMSNormLayer>);
   tryRegister("cpu", nntrainer::createLayer<causallm::MHACoreLayer>);
-  tryRegister("cpu", nntrainer::createLayer<causallm::ESKTapLayer>);
   // tie_word_embedding promoted to core — self-registered on cpu/gpu/cuda.
   tryRegister("cpu", nntrainer::createLayer<causallm::EmbeddingLayer>);
 

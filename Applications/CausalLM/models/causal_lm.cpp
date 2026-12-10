@@ -401,10 +401,8 @@ void CausalLM::setupParameters(json &cfg, json &generation_cfg,
   rng.seed(SAMPLING_SEED);
   global_token_len = 0;
 
-  // Optional EarlySelectKV; omitting "earlyselectkv" keeps the existing path.
+  // Optional RocketKV; omitting "earlyselectkv" keeps the existing path.
   esk_config_.clear();
-  esk_lowrank_file_.clear();
-  ESK_TAPS = false;
   if (nntr_cfg.contains("earlyselectkv")) {
     const auto &settings = nntr_cfg.at("earlyselectkv");
     if (!settings.is_object())
@@ -421,12 +419,7 @@ void CausalLM::setupParameters(json &cfg, json &generation_cfg,
         nntr_cfg.value("fsu", false))
       throw std::invalid_argument(
         "EarlySelectKV currently supports Qwen3 FP32-FP32 without FSU");
-    if (config.proxy == causallm::ESKProxy::LowRank &&
-        config.lowrank_file.empty())
-      throw std::invalid_argument("EarlySelectKV lowrank needs lowrank_file");
     esk_config_ = config.serialize();
-    esk_lowrank_file_ = config.lowrank_file;
-    ESK_TAPS = config.mode == causallm::ESKMode::ES;
   }
 }
 
@@ -1373,14 +1366,6 @@ void CausalLM::setupEarlySelectKV(unsigned int init_len) {
   const causallm::ESKConfig config = causallm::ESKConfig::parse(esk_config_);
   // the official budget counts every new token, the prefill's one included
   const unsigned int max_new = static_cast<unsigned int>(NUM_TO_GENERATE) + 1;
-  causallm::ESKRegistry &reg = causallm::eskRegistry();
-  reg.acquire(this);
-  reg.reset(config, static_cast<unsigned int>(NUM_LAYERS),
-            static_cast<unsigned int>(DIM),
-            static_cast<unsigned int>(NUM_HEADS),
-            static_cast<unsigned int>(NUM_KEY_VALUE_HEADS),
-            static_cast<unsigned int>(HEAD_DIM), NORM_EPS);
-
   auto layer_index = [this](const std::string &name,
                             const std::string &suffix) -> int {
     if (name.compare(0, 5, "layer") != 0 || name.size() <= suffix.size() + 5 ||
@@ -1397,56 +1382,28 @@ void CausalLM::setupEarlySelectKV(unsigned int init_len) {
     }
   };
 
+  // Every MHA layer gets the settings and its run identity (the layer index
+  // decides which leading layers stay dense).
   std::vector<bool> seen(static_cast<size_t>(NUM_LAYERS), false);
-  const bool es = config.mode == causallm::ESKMode::ES;
-  auto configure = [&](ml::train::Layer &layer, nntrainer::RunLayerContext &ctx,
+  auto configure = [&](ml::train::Layer &layer, nntrainer::RunLayerContext &,
                        void *) {
     const std::string &name = layer.getName();
     int index = -1;
-    if (layer.getType() == causallm::MHACoreLayer::type &&
-        (index = layer_index(name, "_attention")) >= 0) {
-      if (seen[index])
-        throw std::invalid_argument("Duplicate EarlySelectKV layer " + name);
-      layer.setProperty({"earlyselectkv=" + esk_config_,
-                         "earlyselectkv_run=" + std::to_string(index) + "," +
-                           std::to_string(init_len) + "," +
-                           std::to_string(max_new)});
-      seen[index] = true;
+    if (layer.getType() != causallm::MHACoreLayer::type ||
+        (index = layer_index(name, "_attention")) < 0)
       return;
-    }
-    if (!es)
-      return;
-    auto weight = [&](const char *what) -> const float * {
-      nntrainer::Tensor &w = ctx.getWeight(0);
-      if (w.getDataType() != ml::train::TensorDim::DataType::FP32)
-        throw std::invalid_argument(std::string("EarlySelectKV needs an "
-                                                "FP32 ") +
-                                    what + " in " + name);
-      return w.getData<float>();
-    };
-    if ((index = layer_index(name, "_attention_norm")) >= 0)
-      reg.layers[index].weights.attn_norm = weight("attention norm");
-    else if ((index = layer_index(name, "_wq")) >= 0) {
-      if (ctx.getWeight(0).getDim().getDataLen() !=
-          static_cast<size_t>(DIM) * NUM_HEADS * HEAD_DIM)
-        throw std::invalid_argument("EarlySelectKV: unexpected " + name);
-      reg.layers[index].weights.wq = weight("W_q");
-    } else if ((index = layer_index(name, "_q_norm")) >= 0)
-      reg.layers[index].weights.q_norm = weight("q_norm");
+    if (seen[index])
+      throw std::invalid_argument("Duplicate EarlySelectKV layer " + name);
+    layer.setProperty({"earlyselectkv=" + esk_config_,
+                       "earlyselectkv_run=" + std::to_string(index) + "," +
+                         std::to_string(init_len) + "," +
+                         std::to_string(max_new)});
+    seen[index] = true;
   };
   model->forEachLayer(configure, nullptr);
   if (std::count(seen.begin(), seen.end(), true) != NUM_LAYERS)
     throw std::invalid_argument(
       "EarlySelectKV requires an MHA cache in every layer");
-  if (es && config.proxy == causallm::ESKProxy::LowRank)
-    reg.loadLowRank(esk_lowrank_file_);
-  if (es)
-    for (int i = 0; i < NUM_LAYERS; ++i)
-      if (!reg.layers[i].weights.ready(config.proxy ==
-                                       causallm::ESKProxy::LowRank))
-        throw std::invalid_argument("EarlySelectKV could not bind the proxy "
-                                    "weights of layer " +
-                                    std::to_string(i));
 
   // Like an on-demand cache, hold no KV pages before the prefill: each layer
   // faults in its prompt rows and releases what Stage 1 removes.
@@ -1460,8 +1417,6 @@ void CausalLM::setupEarlySelectKV(unsigned int init_len) {
                          static_cast<unsigned int>(HEAD_DIM));
   std::ostringstream line;
   line << "[EarlySelectKV] mode=" << causallm::ESKConfig::name(config.mode);
-  if (es)
-    line << " proxy=" << causallm::ESKConfig::name(config.proxy);
   line << " budget=" << config.token_budget << " prompt=" << init_len
        << " kept=" << b.kept << " topk=" << b.topk << " page=" << b.page
        << " r=" << b.channels << " skip_layers=" << config.skip_layers;
@@ -1666,15 +1621,6 @@ void CausalLM::run(const WSTR prompt, bool do_sample, const WSTR system_prompt,
   _input.clear();
 
   unsigned int init_len = init_input.size();
-  // Release the process-wide EarlySelectKV registry when this run ends,
-  // also by an exception, so that another model can run with it.
-  struct ESKRunGuard {
-    const void *model;
-    ~ESKRunGuard() {
-      if (model)
-        causallm::eskRegistry().release(model);
-    }
-  } esk_run_guard{esk_config_.empty() ? nullptr : this};
   if (!esk_config_.empty())
     setupEarlySelectKV(init_len);
   float *input_sample =

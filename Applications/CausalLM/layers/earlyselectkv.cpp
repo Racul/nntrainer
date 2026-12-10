@@ -2,7 +2,7 @@
 /**
  * @file earlyselectkv.cpp
  * @date 07 December 2026
- * @brief EarlySelectKV (ES-Mid proxy routing on RocketKV) for CPU attention
+ * @brief RocketKV two-stage KV selection for CPU causal attention
  * @see earlyselectkv.h
  */
 #include <earlyselectkv.h>
@@ -10,7 +10,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <numeric>
 #include <sstream>
@@ -26,18 +25,9 @@
 #define ESK_USE_AVX2 1
 #endif
 
-#include <cpu_backend.h>
-#include <layer_context.h>
-#include <node_exporter.h>
 #include <thread_manager.h>
-#include <util_func.h>
 
 namespace causallm {
-
-ESKRegistry &eskRegistry() {
-  static ESKRegistry registry;
-  return registry;
-}
 
 /** @brief n floats from FP16 bits (F16C when available). */
 static void eskHalfToFloat(const uint16_t *src, float *dst, size_t n) {
@@ -68,17 +58,6 @@ static float eskDot(const float *a, const float *b, size_t n) {
   return sum;
 }
 
-/** @brief y = x / sqrt(mean(x^2) + eps) * gamma (the RMSNorm layer math). */
-static void eskRmsNorm(const float *x, const float *gamma, unsigned int n,
-                       float eps, float *y) {
-  float ss = 0.0f;
-  for (unsigned int i = 0; i < n; ++i)
-    ss += x[i] * x[i];
-  const float inv = 1.0f / std::sqrt(ss / static_cast<float>(n) + eps);
-  for (unsigned int i = 0; i < n; ++i)
-    y[i] = x[i] * inv * gamma[i];
-}
-
 unsigned int ESKConfig::parseUnsigned(const std::string &text) {
   if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos)
     throw std::invalid_argument("Invalid unsigned EarlySelectKV value '" +
@@ -93,23 +72,15 @@ const char *ESKConfig::name(ESKMode m) {
   switch (m) {
   case ESKMode::RocketKV:
     return "rocketkv";
-  case ESKMode::ES:
-    return "es";
   default:
     return "off";
   }
-}
-
-const char *ESKConfig::name(ESKProxy p) {
-  return p == ESKProxy::LowRank ? "lowrank" : "exact";
 }
 
 void ESKConfig::set(const std::string &key, const std::string &value) {
   if (key == "mode") {
     if (value == "rocketkv")
       mode = ESKMode::RocketKV;
-    else if (value == "es")
-      mode = ESKMode::ES;
     else
       throw std::invalid_argument("Unknown EarlySelectKV mode " + value);
   } else if (key == "token_budget") {
@@ -120,15 +91,6 @@ void ESKConfig::set(const std::string &key, const std::string &value) {
     kernel = parseUnsigned(value);
   } else if (key == "skip_layers") {
     skip_layers = parseUnsigned(value);
-  } else if (key == "proxy") {
-    if (value == "exact")
-      proxy = ESKProxy::Exact;
-    else if (value == "lowrank")
-      proxy = ESKProxy::LowRank;
-    else
-      throw std::invalid_argument("Unknown EarlySelectKV proxy " + value);
-  } else if (key == "lowrank_file") {
-    lowrank_file = value;
   } else {
     throw std::invalid_argument("Unknown EarlySelectKV key " + key);
   }
@@ -144,15 +106,13 @@ void ESKConfig::validate() const {
   if (kernel == 0 || kernel % 2 == 0 || kernel > 65535)
     throw std::invalid_argument(
       "EarlySelectKV kernel must be odd and at most 65535");
-  if (mode != ESKMode::ES && proxy != ESKProxy::Exact)
-    throw std::invalid_argument("EarlySelectKV proxy applies to mode es only");
 }
 
 std::string ESKConfig::serialize() const {
   std::ostringstream text;
   text << "mode:" << name(mode) << ";token_budget:" << token_budget
        << ";window:" << window << ";kernel:" << kernel
-       << ";skip_layers:" << skip_layers << ";proxy:" << name(proxy);
+       << ";skip_layers:" << skip_layers;
   return text.str();
 }
 
@@ -386,29 +346,6 @@ std::vector<unsigned int> eskHsaTopK(const std::vector<float> &slot_scores,
   return out;
 }
 
-void eskProxyQuery(const float *anchor, const ESKProxyWeights &w, bool lowrank,
-                   unsigned int hidden, unsigned int heads_q,
-                   unsigned int head_dim, float eps, float *scratch,
-                   float *out) {
-  const unsigned int width = heads_q * head_dim;
-  std::vector<float> normed(hidden);
-  eskRmsNorm(anchor, w.attn_norm, hidden, eps, normed.data());
-  if (!lowrank) {
-    // y[j] = sum_i x[i] W[i][j]  ->  W^T x with W row-major [H][width]
-    nntrainer::sgemv(0, true, hidden, width, 1.0f, w.wq, width, normed.data(),
-                     1, 0.0f, out, 1);
-  } else {
-    nntrainer::sgemv(0, false, w.rank, hidden, 1.0f, w.down, hidden,
-                     normed.data(), 1, 0.0f, scratch, 1);
-    nntrainer::sgemv(0, false, width, w.rank, 1.0f, w.up, w.rank, scratch, 1,
-                     0.0f, out, 1);
-  }
-  for (unsigned int h = 0; h < heads_q; ++h) {
-    float *qh = out + h * head_dim;
-    eskRmsNorm(qh, w.q_norm, head_dim, eps, qh);
-  }
-}
-
 size_t eskReleaseRows(void *base, size_t row_bytes, size_t first_row,
                       size_t rows) {
 #if defined(_WIN32) || (defined(ENABLE_CUDA) && ENABLE_CUDA == 1)
@@ -484,54 +421,6 @@ void ESKSummary::build(const uint16_t *cache, unsigned int rows) {
     update(r, cache + r * width);
 }
 
-void ESKRegistry::loadLowRank(const std::string &path) {
-  std::ifstream file(path, std::ios::binary);
-  if (!file)
-    throw std::invalid_argument("Cannot open EarlySelectKV low-rank file " +
-                                path);
-  char magic[8];
-  uint32_t meta[4];
-  file.read(magic, 8);
-  file.read(reinterpret_cast<char *>(meta), sizeof(meta));
-  if (!file || std::string(magic, 8) != "ESKSVD01" ||
-      meta[0] != layers.size() || meta[2] != hidden ||
-      meta[3] != heads_q * head_dim || meta[1] == 0 || meta[1] > hidden)
-    throw std::invalid_argument("EarlySelectKV low-rank file " + path +
-                                " does not match the model");
-  const uint32_t rank = meta[1];
-  const size_t per_layer =
-    static_cast<size_t>(rank) * hidden + static_cast<size_t>(meta[3]) * rank;
-  lowrank_data.resize(per_layer * layers.size());
-  file.read(reinterpret_cast<char *>(lowrank_data.data()),
-            lowrank_data.size() * sizeof(float));
-  if (!file || file.peek() != std::char_traits<char>::eof())
-    throw std::invalid_argument("EarlySelectKV low-rank file " + path +
-                                " has the wrong size");
-  for (size_t l = 0; l < layers.size(); ++l) {
-    ESKProxyWeights &w = layers[l].weights;
-    w.down = lowrank_data.data() + l * per_layer;
-    w.up = w.down + static_cast<size_t>(rank) * hidden;
-    w.rank = rank;
-  }
-}
-
-void ESKRegistry::computeProxy(unsigned int target, const float *anchor,
-                               long long position) {
-  if (target >= layers.size())
-    return;
-  ESKLayerEntry &e = layers[target];
-  const bool lowrank = config.proxy == ESKProxy::LowRank;
-  if (!e.weights.ready(lowrank))
-    throw std::runtime_error("EarlySelectKV proxy weights are not bound");
-  std::vector<float> scratch(std::max(hidden, e.weights.rank + 1u));
-  ESKProxySlot &slot = e.route;
-  slot.q.resize(static_cast<size_t>(heads_q) * head_dim);
-  eskProxyQuery(anchor, e.weights, lowrank, hidden, heads_q, head_dim, eps,
-                scratch.data(), slot.q.data());
-  slot.position = position;
-  ++proxy_calls;
-}
-
 bool ESKState::consumeProperty(const std::string &key,
                                const std::string &value) {
   if (key == "earlyselectkv") {
@@ -605,10 +494,8 @@ unsigned int ESKState::routeDecode(const float *routing_q, const uint16_t *key,
   const size_t width = static_cast<size_t>(heads_kv_) * head_dim_;
   summary_.update(row, key + row * width);
   const unsigned int key_len = row + 1;
-  ESKRegistry &reg = eskRegistry();
   if (layer_ < config_.skip_layers || routing_q == nullptr ||
       budgets_.topk >= key_len) {
-    ++reg.dense_steps;
     selection_.clear();
     return 0;
   }
@@ -625,7 +512,6 @@ unsigned int ESKState::routeDecode(const float *routing_q, const uint16_t *key,
       std::memcpy(scratch_v_.data() + dst, value + src,
                   head_dim_ * sizeof(uint16_t));
     }
-  ++reg.sparse_steps;
   return count;
 }
 
@@ -641,46 +527,6 @@ void ESKState::selectInto(const float *q, unsigned int key_len,
                       slot_scores);
     out[g] = eskHsaTopK(slot_scores, summary_.page(), key_len, budgets_.topk);
   });
-}
-
-void ESKTapLayer::finalize(nntrainer::InitLayerContext &context) {
-  if (context.getNumInputs() != 1)
-    throw std::invalid_argument("esk_tap takes exactly one input");
-  context.setOutputDimensions({context.getInputDimensions()[0]});
-}
-
-void ESKTapLayer::forwarding(nntrainer::RunLayerContext &context, bool) {
-  context.getOutput(0).copyData(context.getInput(0));
-}
-
-void ESKTapLayer::incremental_forwarding(nntrainer::RunLayerContext &context,
-                                         unsigned int from, unsigned int to,
-                                         bool) {
-  nntrainer::Tensor &in = context.getInput(0);
-  nntrainer::Tensor &out = context.getOutput(0);
-  const size_t rows = static_cast<size_t>(to - from);
-  const size_t width = in.width();
-  if (in.batch() != 1 ||
-      in.getDataType() != ml::train::TensorDim::DataType::FP32)
-    throw std::invalid_argument("esk_tap needs batch-one FP32 activations");
-  std::memcpy(out.getData<float>(), in.getData<float>(),
-              rows * width * sizeof(float));
-  ESKRegistry &reg = eskRegistry();
-  if (!reg.active || reg.config.mode != ESKMode::ES || rows != 1)
-    return;
-  reg.computeProxy(layer_ + 1, in.getData<float>(), from);
-}
-
-void ESKTapLayer::setProperty(const std::vector<std::string> &values) {
-  for (const auto &value : values) {
-    std::string key, text;
-    if (nntrainer::getKeyValue(value, key, text) != ML_ERROR_NONE)
-      throw std::invalid_argument("esk_tap: malformed property " + value);
-    if (key == "esk_layer")
-      layer_ = ESKConfig::parseUnsigned(text);
-    else
-      throw std::invalid_argument("esk_tap: unknown property " + key);
-  }
 }
 
 } // namespace causallm

@@ -51,7 +51,6 @@ Applications/CausalLM/res/qwen3/qwen3-0.6b/*
 !Applications/CausalLM/res/qwen3/qwen3-0.6b/gguf_to_nntrainer.py
 !Applications/CausalLM/res/qwen3/qwen3-0.6b/README.md
 !Applications/CausalLM/res/qwen3/qwen3-0.6b/build_qs4cx.sh
-!Applications/CausalLM/res/qwen3/qwen3-0.6b/esk_wq_svd.py
 # gemma2 QS4CX conversion pipeline
 !Applications/CausalLM/res/gemma2/
 Applications/CausalLM/res/gemma2/*

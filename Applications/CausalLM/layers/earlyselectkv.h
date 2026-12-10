@@ -2,20 +2,15 @@
 /**
  * @file earlyselectkv.h
  * @date 07 December 2026
- * @brief EarlySelectKV anticipatory KV selection on RocketKV (HSA) routing
- *        for CPU causal attention
- * @note C++ implementation of "EarlySelectKV: Anticipatory KV Selection via
- *       Cross-Layer Query Proxies" (Liu et al., EMNLP 2026) after its official
- *       code (github.com/sea-with-sakura/EarlySelectKV: pipeline/lookaheadkv,
- *       pipeline/auxiliary_kv_cache.py, pipeline/runtime_decode_utils.py).
- *       The base selector is RocketKV: Stage 1 compresses the prompt KV once
- *       after the prefill (SnapKV-style observation window, max-pooling, per
- *       KV head keep sets); Stage 2 routes every decode query over K_min/K_max
- *       page summaries with a top-r channel approximation and attends to the
- *       token top-k. EarlySelectKV only replaces the routing query of layer
- *       l+1 by a proxy built from layer l's post-attention residual (ES-Mid):
- *       RMSNorm_{l+1} -> W_q^{l+1} (exact or low-rank) -> q_norm_{l+1},
- *       rotated at the current position. Attention always uses the real query.
+ * @brief RocketKV two-stage KV selection for CPU causal attention
+ * @note C++ port of the RocketKV selector as implemented in the official
+ *       EarlySelectKV code (github.com/sea-with-sakura/EarlySelectKV:
+ *       pipeline/lookaheadkv, pipeline/auxiliary_kv_cache.py,
+ *       pipeline/runtime_decode_utils.py), without its cross-layer query
+ *       proxies. Stage 1 compresses the prompt KV once after the prefill
+ *       (SnapKV-style observation window, max-pooling, per KV head keep sets);
+ *       Stage 2 routes every decode query over K_min/K_max page summaries
+ *       with a top-r channel approximation and attends to the token top-k.
  * @note Returning the rows Stage 1 removes to the system (madvise) is POSIX
  *       only: on Windows and in CUDA builds eskReleaseRows() is a no-op and
  *       peak memory does not drop.
@@ -29,7 +24,6 @@
 #include <vector>
 
 #include <fp16.h>
-#include <layer_devel.h>
 #include <tensor.h>
 
 #ifndef WIN_EXPORT
@@ -46,30 +40,25 @@ namespace causallm {
 /* Configuration                                                            */
 /* ------------------------------------------------------------------------ */
 
-/** @brief What the layer does: RocketKV, or RocketKV routed by ES proxies. */
-enum class ESKMode { Off, RocketKV, ES };
-/** @brief ES proxy projection. */
-enum class ESKProxy { Exact, LowRank };
+/** @brief Whether the layer runs RocketKV. */
+enum class ESKMode { Off, RocketKV };
 
 /**
  * @brief Settings of the "earlyselectkv" object of nntr_config.json.
- * Defaults follow the official code (window 32, kernel 63, ES-Mid, T = 20).
+ * Defaults follow the official code (window 32, kernel 63).
  */
 struct WIN_EXPORT ESKConfig {
   ESKMode mode = ESKMode::Off;
   unsigned int token_budget = 256; /**< B */
   unsigned int window = 32;        /**< Stage-1 observation window */
   unsigned int kernel = 63;        /**< Stage-1 max-pool kernel */
-  unsigned int skip_layers = 1;    /**< dense layers (RocketKV) */
-  ESKProxy proxy = ESKProxy::Exact;
-  std::string lowrank_file; /**< model level, not serialized */
+  unsigned int skip_layers = 1;    /**< leading dense layers */
 
   bool enabled() const { return mode != ESKMode::Off; }
 
   static unsigned int parseUnsigned(const std::string &text);
 
   static const char *name(ESKMode m);
-  static const char *name(ESKProxy p);
 
   /** @brief Set one key from its JSON text (strings unquoted). */
   void set(const std::string &key, const std::string &value);
@@ -225,34 +214,6 @@ eskHsaTopK(const std::vector<float> &slot_scores, unsigned int page,
            unsigned int key_len, unsigned int topk);
 
 /* ------------------------------------------------------------------------ */
-/* Proxy query (_compute_next_layer_query)                                  */
-/* ------------------------------------------------------------------------ */
-
-/** @brief Weights of one target layer's routing projection. */
-struct ESKProxyWeights {
-  const float *attn_norm = nullptr; /**< input RMSNorm gamma [H] */
-  const float *wq = nullptr;        /**< W_q [H][Hq * D] (in, out) */
-  const float *q_norm = nullptr;    /**< per-head RMSNorm gamma [D] */
-  const float *down = nullptr;      /**< low rank [r][H] */
-  const float *up = nullptr;        /**< low rank [Hq * D][r] */
-  unsigned int rank = 0;
-  bool ready(bool lowrank) const {
-    return attn_norm && q_norm &&
-           (lowrank ? (down && up && rank != 0) : wq != nullptr);
-  }
-};
-
-/**
- * @brief Pre-RoPE proxy query of a target layer from an anchor hidden state:
- * RMSNorm_target -> W_q (or up . down) -> per-head q_norm.
- * @param scratch at least max(H, rank) floats
- */
-WIN_EXPORT void eskProxyQuery(const float *anchor, const ESKProxyWeights &w,
-                              bool lowrank, unsigned int hidden,
-                              unsigned int heads_q, unsigned int head_dim,
-                              float eps, float *scratch, float *out);
-
-/* ------------------------------------------------------------------------ */
 /* KV page release                                                          */
 /* ------------------------------------------------------------------------ */
 
@@ -267,92 +228,6 @@ WIN_EXPORT size_t eskReleaseRows(void *base, size_t row_bytes, size_t first_row,
 
 /** @brief eskReleaseRows() on a [1, 1, rows, width] cache tensor. */
 WIN_EXPORT size_t eskReleaseRows(nntrainer::Tensor &cache, size_t first_row);
-
-/* ------------------------------------------------------------------------ */
-/* Cross-layer registry (one instance, defined in mha_core.cpp)             */
-/* ------------------------------------------------------------------------ */
-
-/** @brief Proxy of one target layer for one decode position. */
-struct ESKProxySlot {
-  std::vector<float> q; /**< pre-RoPE [Hq * D] */
-  long long position = -1;
-};
-
-/** @brief Per-target-layer routing state shared by tap layers and MHA. */
-struct ESKLayerEntry {
-  ESKProxyWeights weights;
-  ESKProxySlot route; /**< proxy from the previous block's mid anchor */
-};
-
-/**
- * @brief Model-wide EarlySelectKV state: the run configuration, the proxy
- * weights and slots of every layer, and the step counts of the last run. One
- * process has one registry, so one model at a time may run with it.
- */
-struct WIN_EXPORT ESKRegistry {
-  ESKConfig config;
-  bool active = false;
-  const void *owner = nullptr; /**< model whose run uses the registry */
-  unsigned int hidden = 0, heads_q = 0, heads_kv = 0, head_dim = 0;
-  float eps = 1e-6f;
-  std::vector<ESKLayerEntry> layers;
-  std::vector<float> lowrank_data; /**< owns down/up of every layer */
-  // decode step counts of the last run
-  unsigned long long proxy_calls = 0, sparse_steps = 0, dense_steps = 0;
-
-  void reset(const ESKConfig &cfg, unsigned int num_layers,
-             unsigned int hidden_, unsigned int heads_q_,
-             unsigned int heads_kv_, unsigned int head_dim_, float eps_) {
-    config = cfg;
-    active = cfg.enabled();
-    hidden = hidden_;
-    heads_q = heads_q_;
-    heads_kv = heads_kv_;
-    head_dim = head_dim_;
-    eps = eps_;
-    layers.assign(num_layers, ESKLayerEntry());
-    proxy_calls = sparse_steps = dense_steps = 0;
-  }
-
-  void clear() {
-    active = false;
-    layers.clear();
-    lowrank_data.clear();
-  }
-
-  /** @brief Claim the registry for a run of `model`; another model may not
-   * claim it until that run releases it. */
-  void acquire(const void *model) {
-    if (active && owner != model)
-      throw std::invalid_argument(
-        "EarlySelectKV is already running in another model");
-    owner = model;
-  }
-
-  /** @brief End the run of `model`: drop its weights and proxies. */
-  void release(const void *model) {
-    if (owner != model)
-      return;
-    clear();
-    owner = nullptr;
-  }
-
-  /**
-   * @brief Load "ESKSVD01" low-rank factors: header (magic[8], u32 layers,
-   * rank, in, out) then per layer down [rank][in] and up [out][rank] FP32.
-   */
-  void loadLowRank(const std::string &path);
-
-  /**
-   * @brief Compute the proxy of target layer `target` from the mid anchor (the
-   * post-attention residual of the previous block) at absolute `position`.
-   */
-  void computeProxy(unsigned int target, const float *anchor,
-                    long long position);
-};
-
-/** @brief The process-wide registry. */
-WIN_EXPORT ESKRegistry &eskRegistry();
 
 /* ------------------------------------------------------------------------ */
 /* Per-layer state of an MHA core                                           */
@@ -413,7 +288,7 @@ public:
    * @brief Decode routing of one step whose K/V are already in the cache at
    * physical row `row` (= rows before this token). Updates the summary and,
    * when the layer routes, gathers the selected rows into scratch K/V.
-   * @param routing_q the rotated routing query (real or proxy), nullptr: dense
+   * @param routing_q the rotated query of this step, nullptr: dense
    * @return the gathered row count, or 0 for dense attention
    */
   unsigned int routeDecode(const float *routing_q, const uint16_t *key,
@@ -446,46 +321,6 @@ private:
   ESKSummary summary_;
   std::vector<std::vector<unsigned int>> keep_, selection_;
   std::vector<uint16_t> scratch_k_, scratch_v_;
-};
-
-/* ------------------------------------------------------------------------ */
-/* Tap layer: pass-through that builds the next layer's proxy               */
-/* ------------------------------------------------------------------------ */
-
-/**
- * @brief Identity layer placed on a decoder block's post-attention residual
- * (the "mid" anchor). During decode it hands the anchor to the registry,
- * which builds the proxy query of the next layer.
- */
-class WIN_EXPORT ESKTapLayer final : public nntrainer::Layer {
-public:
-  ESKTapLayer() = default;
-
-  void finalize(nntrainer::InitLayerContext &context) override;
-
-  void forwarding(nntrainer::RunLayerContext &context, bool) override;
-
-  void incremental_forwarding(nntrainer::RunLayerContext &context,
-                              unsigned int from, unsigned int to,
-                              bool) override;
-
-  void calcDerivative(nntrainer::RunLayerContext &) override {
-    throw std::runtime_error("esk_tap does not support training");
-  }
-
-  bool supportBackwarding() const override { return false; }
-
-  void exportTo(nntrainer::Exporter &,
-                const ml::train::ExportMethods &) const override {}
-
-  const std::string getType() const override { return ESKTapLayer::type; }
-
-  void setProperty(const std::vector<std::string> &values) override;
-
-  inline static const std::string type = "esk_tap";
-
-private:
-  unsigned int layer_ = 0;
 };
 
 } // namespace causallm

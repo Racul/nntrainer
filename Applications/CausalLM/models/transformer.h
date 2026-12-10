@@ -752,9 +752,6 @@ protected:
   unsigned int SLIDING_WINDOW_PATTERN = 5;
   unsigned int ROPE_THETA = 10000; /**< RoPE theta value */
   float NORM_EPS = 1e-5;           /**< RMSNorm epsilon value */
-  /** EarlySelectKV ES: put an esk_tap layer on every block's post-attention
-   *  residual. Off keeps the graph unchanged. */
-  bool ESK_TAPS = false;
   float EMBEDDING_SCALE = 1.0f;
   int GQA_SIZE;
 

@@ -19,8 +19,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <functional>
 #include <limits>
 #include <random>
 #include <string>
@@ -36,7 +34,6 @@ namespace {
 using causallm::ESKBudgets;
 using causallm::ESKConfig;
 using causallm::ESKMode;
-using causallm::ESKProxy;
 using causallm::ESKSummary;
 
 // clang-format off
@@ -100,20 +97,18 @@ std::vector<float> randomValues(size_t n, uint32_t seed, float scale = 1.0f) {
 
 TEST(ESKAlgo, ConfigParseValidateRoundTrip) {
   ESKConfig c;
-  c.set("mode", "es");
+  c.set("mode", "rocketkv");
   c.set("token_budget", "512");
   c.set("window", "16");
   c.set("kernel", "31");
   c.set("skip_layers", "2");
-  c.set("proxy", "lowrank");
   c.validate();
   const ESKConfig back = ESKConfig::parse(c.serialize());
-  EXPECT_EQ(back.mode, ESKMode::ES);
+  EXPECT_EQ(back.mode, ESKMode::RocketKV);
   EXPECT_EQ(back.token_budget, 512u);
   EXPECT_EQ(back.window, 16u);
   EXPECT_EQ(back.kernel, 31u);
   EXPECT_EQ(back.skip_layers, 2u);
-  EXPECT_EQ(back.proxy, ESKProxy::LowRank);
   EXPECT_EQ(back.serialize(), c.serialize());
   EXPECT_EQ(c.serialize().find('='), std::string::npos);
   EXPECT_EQ(c.serialize().find(' '), std::string::npos);
@@ -127,13 +122,15 @@ TEST(ESKAlgo, ConfigParseValidateRoundTrip) {
   bad.set("kernel", "62");
   EXPECT_THROW(bad.validate(), std::invalid_argument); // even kernel
   bad.set("kernel", "63");
-  bad.set("proxy", "lowrank");
-  EXPECT_THROW(bad.validate(), std::invalid_argument); // proxy without es
+  EXPECT_NO_THROW(bad.validate());
 }
 
 TEST(ESKAlgo, RejectsRemovedSettings_n) {
   for (const auto &item : std::vector<std::pair<std::string, std::string>>{
          {"mode", "keep"},
+         {"mode", "es"},
+         {"proxy", "exact"},
+         {"lowrank_file", "factors.bin"},
          {"anchor", "mid"},
          {"mid_until_layer", "20"},
          {"fidelity", "false"},
@@ -151,21 +148,6 @@ TEST(ESKAlgo, RejectsHugeKernel_n) {
     c.set("kernel", kernel);
     EXPECT_THROW(c.validate(), std::invalid_argument) << kernel;
   }
-}
-
-TEST(ESKAlgo, RegistryServesOneRunningModel_n) {
-  causallm::ESKRegistry reg;
-  ESKConfig config;
-  config.set("mode", "rocketkv");
-  const int first = 0, second = 0;
-  reg.acquire(&first);
-  reg.reset(config, 1, 8, 2, 1, 4, 1e-6f);
-  EXPECT_THROW(reg.acquire(&second), std::invalid_argument);
-  reg.release(&second); // not the owner: no effect
-  EXPECT_TRUE(reg.active);
-  reg.release(&first);
-  EXPECT_FALSE(reg.active);
-  EXPECT_NO_THROW(reg.acquire(&second));
 }
 
 TEST(ESKAlgo, RoundAndChunkSizeMatchPython) {
@@ -324,87 +306,6 @@ TEST(ESKAlgo, TopKBreaksTiesBySmallerIndex) {
             (std::vector<unsigned int>{1, 2}));
 }
 
-TEST(ESKAlgo, ProxyQueryMatchesReference) {
-  constexpr unsigned int H = 16, heads = 2, dim = 4, width = heads * dim;
-  const auto x = randomValues(H, 1, 2.0f);
-  const auto gamma = randomValues(H, 2);
-  const auto wq = randomValues(H * width, 3);
-  const auto qn = randomValues(dim, 4);
-  causallm::ESKProxyWeights w;
-  w.attn_norm = gamma.data();
-  w.wq = wq.data();
-  w.q_norm = qn.data();
-  std::vector<float> scratch(H), out(width);
-  causallm::eskProxyQuery(x.data(), w, false, H, heads, dim, 1e-6f,
-                          scratch.data(), out.data());
-  // reference: RMSNorm -> x W -> per-head RMSNorm
-  double ss = 0;
-  for (float v : x)
-    ss += v * v;
-  const double inv = 1.0 / std::sqrt(ss / H + 1e-6);
-  std::vector<double> xn(H), y(width, 0.0);
-  for (unsigned int i = 0; i < H; ++i)
-    xn[i] = x[i] * inv * gamma[i];
-  for (unsigned int i = 0; i < H; ++i)
-    for (unsigned int j = 0; j < width; ++j)
-      y[j] += xn[i] * wq[i * width + j];
-  for (unsigned int h = 0; h < heads; ++h) {
-    double s2 = 0;
-    for (unsigned int d = 0; d < dim; ++d)
-      s2 += y[h * dim + d] * y[h * dim + d];
-    const double hinv = 1.0 / std::sqrt(s2 / dim + 1e-6);
-    for (unsigned int d = 0; d < dim; ++d)
-      expectNear(out[h * dim + d], (float)(y[h * dim + d] * hinv * qn[d]),
-                 1e-5f, "exact " + std::to_string(h * dim + d));
-  }
-  // a full-rank factorization (down = I, up = W^T) reproduces the exact path
-  std::vector<float> down(H * H, 0.0f), up(width * H);
-  for (unsigned int i = 0; i < H; ++i)
-    down[i * H + i] = 1.0f;
-  for (unsigned int j = 0; j < width; ++j)
-    for (unsigned int i = 0; i < H; ++i)
-      up[j * H + i] = wq[i * width + j];
-  w.down = down.data();
-  w.up = up.data();
-  w.rank = H;
-  std::vector<float> low(width);
-  causallm::eskProxyQuery(x.data(), w, true, H, heads, dim, 1e-6f,
-                          scratch.data(), low.data());
-  for (unsigned int j = 0; j < width; ++j)
-    expectNear(low[j], out[j], 1e-5f, "lowrank " + std::to_string(j));
-}
-
-TEST(ESKAlgo, LowRankFileIsValidated) {
-  auto &reg = causallm::eskRegistry();
-  ESKConfig cfg;
-  cfg.set("mode", "es");
-  cfg.set("proxy", "lowrank");
-  reg.reset(cfg, 2, 4, 2, 1, 2, 1e-6f); // H 4, width 4
-  const std::string path = ::testing::TempDir() + "esk_svd_test.bin";
-  auto write = [&](uint32_t layers, uint32_t rank, uint32_t in, uint32_t out,
-                   size_t floats) {
-    std::ofstream f(path, std::ios::binary);
-    f.write("ESKSVD01", 8);
-    const uint32_t meta[4] = {layers, rank, in, out};
-    f.write(reinterpret_cast<const char *>(meta), sizeof(meta));
-    std::vector<float> data(floats, 0.5f);
-    f.write(reinterpret_cast<const char *>(data.data()),
-            data.size() * sizeof(float));
-  };
-  write(2, 3, 4, 4, 2 * (3 * 4 + 4 * 3));
-  EXPECT_NO_THROW(reg.loadLowRank(path));
-  EXPECT_EQ(reg.layers[1].weights.rank, 3u);
-  EXPECT_EQ(reg.layers[1].weights.up - reg.layers[1].weights.down, 12);
-  write(3, 3, 4, 4, 3 * 24); // layer count
-  EXPECT_THROW(reg.loadLowRank(path), std::invalid_argument);
-  write(2, 3, 4, 4, 2 * 24 - 1); // truncated
-  EXPECT_THROW(reg.loadLowRank(path), std::invalid_argument);
-  write(2, 3, 4, 4, 2 * 24 + 1); // trailing data
-  EXPECT_THROW(reg.loadLowRank(path), std::invalid_argument);
-  std::remove(path.c_str());
-  reg.clear();
-}
-
 TEST(ESKAlgo, ReleaseRowsKeepsKeptRows) {
 #if !defined(_WIN32)
   const long page = ::sysconf(_SC_PAGESIZE);
@@ -441,11 +342,6 @@ TEST(ESKAlgo, StateCompactsAndGathers) {
   causallm::ESKState state;
   ASSERT_TRUE(state.consumeProperty("earlyselectkv", cfg.serialize()));
   ASSERT_TRUE(state.consumeProperty("earlyselectkv_run", "0,40,7"));
-  causallm::eskRegistry().reset(cfg, 1, 16, heads_q, heads_kv, D, 1e-6f);
-  // the process-wide registry must not stay active for the model tests
-  struct ClearRegistry {
-    ~ClearRegistry() { causallm::eskRegistry().clear(); }
-  } clear_registry;
 
   nntrainer::Tensor q(nntrainer::TensorDim(1, 1, n, heads_q * D), true);
   nntrainer::Tensor key(nntrainer::TensorDim(1, 1, cap, width,
@@ -560,13 +456,13 @@ std::string logValue(const std::string &log, const std::string &prefix,
 /**
  * @brief Three-layer tiny Qwen3 (GQA 2, head_dim 8) with random weights, a
  * 14-token prompt and 6 generated tokens (EOS banned), run through
- * CausalLM::run(). `prepare` may inspect the model before the run.
+ * CausalLM::run().
  */
-std::string
-runTinyQwen3(const std::string &test_name, const causallm::json &extra_nntr,
-             std::string *log = nullptr, TinyQwen3CausalLM **keep = nullptr,
-             const std::function<void(TinyQwen3CausalLM &)> &prepare = nullptr,
-             const std::string &prompt = kTinyPrompt) {
+std::string runTinyQwen3(const std::string &test_name,
+                         const causallm::json &extra_nntr,
+                         std::string *log = nullptr,
+                         TinyQwen3CausalLM **keep = nullptr,
+                         const std::string &prompt = kTinyPrompt) {
   static std::vector<std::unique_ptr<TinyQwen3CausalLM>> alive;
   const auto files = causallm_test::makeTinyCausalLMFiles(
     "ESKModelTest", test_name, "Qwen3_FP32");
@@ -614,8 +510,6 @@ runTinyQwen3(const std::string &test_name, const causallm::json &extra_nntr,
           causallm_test::isRmsNormLayerType(layer.getType()) ? 1.0f : dist(rng);
     }
   });
-  if (prepare)
-    prepare(*model);
   {
     ClogCapture capture;
     model->runPrompt(prompt);
@@ -658,7 +552,6 @@ TEST(ESKModelTest, CoveringBudgetMatchesBaseline) {
     "Covered", {{"earlyselectkv", tinyRocket({{"token_budget", 64}})}}, &log);
   EXPECT_EQ(covered, base);
   EXPECT_EQ(logValue(log, "[EarlySelectKV] mode=rocketkv", "kept"), "14");
-  EXPECT_EQ(causallm::eskRegistry().sparse_steps, 0u);
 }
 
 /**
@@ -682,9 +575,6 @@ TEST(ESKModelTest, RocketKVRoutesOnBothArms) {
   EXPECT_EQ(logValue(log_flash, head, "kept"), "7") << log_flash;
   EXPECT_EQ(logValue(log_flash, head, "topk"), "3");
   EXPECT_EQ(logValue(log_flash, head, "page"), "2");
-  // 6 decode steps x layers 1, 2 (layer 0 dense), counted by the row run
-  EXPECT_EQ(causallm::eskRegistry().sparse_steps, 12u);
-  EXPECT_EQ(causallm::eskRegistry().dense_steps, 6u);
 }
 
 /**
@@ -705,57 +595,8 @@ TEST(ESKModelTest, RejectsUnsupportedRuns) {
     std::invalid_argument);
   EXPECT_THROW(runTinyQwen3("RejectsType", {{"earlyselectkv", 0.5}}),
                std::invalid_argument);
-  EXPECT_THROW(
-    runTinyQwen3("RejectsLowRank",
-                 {{"earlyselectkv", {{"mode", "es"}, {"proxy", "lowrank"}}}}),
-    std::invalid_argument);
-}
-
-namespace {
-/** @brief Number of esk_tap layers of a model. */
-unsigned int countTaps(TinyQwen3CausalLM &model) {
-  unsigned int taps = 0;
-  model.forEachLayer(
-    [&](ml::train::Layer &layer, nntrainer::RunLayerContext &, void *) {
-      if (layer.getType() == causallm::ESKTapLayer::type)
-        ++taps;
-    });
-  return taps;
-}
-
-causallm::json tinyEs(causallm::json extra = causallm::json::object()) {
-  causallm::json s = tinyRocket();
-  s["mode"] = "es";
-  for (const auto &item : extra.items())
-    s[item.key()] = item.value();
-  return s;
-}
-} // namespace
-
-/**
- * @brief ES-Mid builds the next layer's proxy from the mid tap, routes every
- * decode step of layers 1-2 and keeps the graph of an ES-off model unchanged.
- */
-TEST(ESKModelTest, ProxiesRouteAndTapsOnlyWithEs) {
-  TinyQwen3CausalLM *off = nullptr, *es = nullptr;
-  runTinyQwen3("TapsOff", {{"earlyselectkv", tinyRocket()}}, nullptr, &off);
-  ASSERT_NE(off, nullptr);
-  EXPECT_EQ(countTaps(*off), 0u);
-  TinyQwen3CausalLM *plain = nullptr;
-  runTinyQwen3("TapsPlain", causallm::json::object(), nullptr, &plain);
-  EXPECT_EQ(countTaps(*plain), 0u);
-
-  std::string log;
-  const auto text =
-    runTinyQwen3("ProxyMid", {{"earlyselectkv", tinyEs()}}, &log, &es);
-  EXPECT_FALSE(text.empty());
-  EXPECT_NE(log.find("[EarlySelectKV] mode=es proxy=exact"), std::string::npos)
-    << log;
-  // targets 1 and 2 at each of the 6 decode steps
-  EXPECT_EQ(causallm::eskRegistry().proxy_calls, 12u);
-  EXPECT_EQ(causallm::eskRegistry().sparse_steps, 12u);
-  ASSERT_NE(es, nullptr);
-  EXPECT_EQ(countTaps(*es), 3u); // one mid tap per block
+  EXPECT_THROW(runTinyQwen3("RejectsEs", {{"earlyselectkv", {{"mode", "es"}}}}),
+               std::invalid_argument);
 }
 
 /**
@@ -763,63 +604,11 @@ TEST(ESKModelTest, ProxiesRouteAndTapsOnlyWithEs) {
  * routed before the summary exists.
  */
 TEST(ESKModelTest, OneTokenPromptGenerates) {
-  for (const auto &settings : {tinyRocket(), tinyEs()}) {
-    std::string log, text;
-    EXPECT_NO_THROW(text =
-                      runTinyQwen3("OneToken", {{"earlyselectkv", settings}},
-                                   &log, nullptr, nullptr, "hello"))
-      << settings.dump() << "\n"
-      << log;
-    EXPECT_FALSE(text.empty()) << settings.dump();
-    EXPECT_NE(log.find(" prompt=1 "), std::string::npos) << log;
-  }
-}
-
-/**
- * @brief A full-rank factorization (down = I, up = W_q^T) of every layer
- * gives the exact proxy, so ES-Mid low-rank generates what exact does.
- */
-TEST(ESKModelTest, FullRankLowRankMatchesExact) {
-  const auto exact =
-    runTinyQwen3("LowRankExact", {{"earlyselectkv", tinyEs()}});
-  const std::string path = ::testing::TempDir() + "esk_tiny_svd.bin";
-  auto write_file = [&](TinyQwen3CausalLM &model) {
-    constexpr uint32_t layers = 3, hidden = 64, width = 64;
-    std::vector<std::vector<float>> wq(layers);
-    model.forEachLayer(
-      [&](ml::train::Layer &layer, nntrainer::RunLayerContext &ctx, void *) {
-        const std::string &name = layer.getName();
-        for (uint32_t l = 0; l < layers; ++l)
-          if (name == "layer" + std::to_string(l) + "_wq") {
-            const float *w = ctx.getWeight(0).getData<float>();
-            wq[l].assign(w, w + hidden * width);
-          }
-      });
-    std::ofstream f(path, std::ios::binary);
-    f.write("ESKSVD01", 8);
-    const uint32_t meta[4] = {layers, hidden, hidden, width};
-    f.write(reinterpret_cast<const char *>(meta), sizeof(meta));
-    for (uint32_t l = 0; l < layers; ++l) {
-      ASSERT_EQ(wq[l].size(), (size_t)hidden * width);
-      std::vector<float> down(hidden * hidden, 0.0f), up(width * hidden);
-      for (uint32_t i = 0; i < hidden; ++i)
-        down[i * hidden + i] = 1.0f;
-      for (uint32_t j = 0; j < width; ++j)
-        for (uint32_t i = 0; i < hidden; ++i)
-          up[j * hidden + i] = wq[l][i * width + j];
-      f.write(reinterpret_cast<const char *>(down.data()),
-              down.size() * sizeof(float));
-      f.write(reinterpret_cast<const char *>(up.data()),
-              up.size() * sizeof(float));
-    }
-  };
-  std::string log;
-  const auto low = runTinyQwen3(
-    "LowRankFull",
-    {{"earlyselectkv", tinyEs({{"proxy", "lowrank"}, {"lowrank_file", path}})}},
-    &log, nullptr, write_file);
-  std::remove(path.c_str());
-  EXPECT_EQ(low, exact) << log;
-  EXPECT_NE(log.find("[EarlySelectKV] mode=es proxy=lowrank"),
-            std::string::npos);
+  std::string log, text;
+  EXPECT_NO_THROW(text =
+                    runTinyQwen3("OneToken", {{"earlyselectkv", tinyRocket()}},
+                                 &log, nullptr, "hello"))
+    << log;
+  EXPECT_FALSE(text.empty());
+  EXPECT_NE(log.find(" prompt=1 "), std::string::npos) << log;
 }
