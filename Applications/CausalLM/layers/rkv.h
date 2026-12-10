@@ -54,37 +54,19 @@ namespace causallm {
 /** @brief Keys per transposed block of the similarity kernels. */
 constexpr unsigned int kRKVLanes = 8;
 
-/** @brief Where the recent-copy retention is applied (M4). */
-enum class RKVRetainAxis {
-  Code, /**< cal_similarity(): zero S[i, j*] before the column mean */
-  Paper /**< Eq. 6 / Alg. 1: drop S[i, j*] from token i's own mean */
-};
-
-/** @brief Selection unit of the joint score (M5). */
-enum class RKVHeadSelect {
-  PerKVHead, /**< r1_kv.py: top-k per KV head */
-  Shared     /**< Alg. 1: one top-k of the head-mean score for every head */
-};
-
-/** @brief GQA reduction of the observation logits (M3). */
-enum class RKVGqaPool { Max, Mean };
-
 /**
  * @brief Runtime settings of the "rkv" nntr_config object. Exactly one of
  * ratio or budget enables R-KV; ratio 0 keeps every row (page release only).
  */
 struct RKVConfig {
-  double ratio = -1.0;       /**< < 0: unset, 0: keep, else 1 - B / prompt */
-  unsigned int budget = 0;   /**< 0: unset, else the fixed B_budget */
-  unsigned int window = 8;   /**< alpha: observation queries and kept tail */
-  unsigned int buffer = 128; /**< B_buffer: decode re-compression interval */
-  unsigned int kernel = 7;   /**< importance max-pool size (odd) */
-  RKVGqaPool gqa_pool = RKVGqaPool::Max;
-  double threshold = 0.5;  /**< T: similar-token threshold */
-  unsigned int retain = 1; /**< beta: recent similar tokens retained */
-  RKVRetainAxis retain_axis = RKVRetainAxis::Code;
-  double lambda = 0.1; /**< importance weight of Z */
-  RKVHeadSelect heads = RKVHeadSelect::PerKVHead;
+  double ratio = -1.0;         /**< < 0: unset, 0: keep, else 1 - B / prompt */
+  unsigned int budget = 0;     /**< 0: unset, else the fixed B_budget */
+  unsigned int window = 8;     /**< alpha: observation queries and kept tail */
+  unsigned int buffer = 128;   /**< B_buffer: decode re-compression interval */
+  unsigned int kernel = 7;     /**< importance max-pool size (odd) */
+  double threshold = 0.5;      /**< T: similar-token threshold */
+  unsigned int retain = 1;     /**< beta: recent similar tokens retained */
+  double lambda = 0.1;         /**< importance weight of Z */
   bool decode_compress = true; /**< false: compress after the prefill only */
 
   bool enabled() const { return ratio >= 0.0 || budget != 0; }
@@ -154,16 +136,6 @@ struct RKVConfig {
     return exact;
   }
 
-  static const char *name(RKVRetainAxis axis) {
-    return axis == RKVRetainAxis::Code ? "code" : "paper";
-  }
-  static const char *name(RKVHeadSelect heads) {
-    return heads == RKVHeadSelect::PerKVHead ? "per_kv_head" : "shared";
-  }
-  static const char *name(RKVGqaPool pool) {
-    return pool == RKVGqaPool::Max ? "max" : "mean";
-  }
-
   /** @brief Apply one setting given as its JSON key and textual value. */
   void set(const std::string &key, const std::string &raw) {
     const std::string value = stripQuotes(raw);
@@ -182,33 +154,12 @@ struct RKVConfig {
       buffer = parseUnsigned(value);
     } else if (key == "kernel") {
       kernel = parseUnsigned(value);
-    } else if (key == "gqa_pool") {
-      if (value == "max")
-        gqa_pool = RKVGqaPool::Max;
-      else if (value == "mean")
-        gqa_pool = RKVGqaPool::Mean;
-      else
-        throw std::invalid_argument("R-KV gqa_pool must be max or mean");
     } else if (key == "threshold") {
       threshold = parseNumber(value);
     } else if (key == "retain") {
       retain = parseUnsigned(value);
-    } else if (key == "retain_axis") {
-      if (value == "code")
-        retain_axis = RKVRetainAxis::Code;
-      else if (value == "paper")
-        retain_axis = RKVRetainAxis::Paper;
-      else
-        throw std::invalid_argument("R-KV retain_axis must be code or paper");
     } else if (key == "lambda") {
       lambda = parseNumber(value);
-    } else if (key == "heads") {
-      if (value == "per_kv_head")
-        heads = RKVHeadSelect::PerKVHead;
-      else if (value == "shared")
-        heads = RKVHeadSelect::Shared;
-      else
-        throw std::invalid_argument("R-KV heads must be per_kv_head or shared");
     } else if (key == "decode_compress") {
       decode_compress = parseBool(value);
     } else {
@@ -244,9 +195,8 @@ struct RKVConfig {
     if (budget)
       text << "budget:" << budget << ';';
     text << "window:" << window << ";buffer:" << buffer << ";kernel:" << kernel
-         << ";gqa_pool:" << name(gqa_pool) << ";threshold:" << number(threshold)
-         << ";retain:" << retain << ";retain_axis:" << name(retain_axis)
-         << ";lambda:" << number(lambda) << ";heads:" << name(heads)
+         << ";threshold:" << number(threshold) << ";retain:" << retain
+         << ";lambda:" << number(lambda)
          << ";decode_compress:" << (decode_compress ? 1 : 0);
     return text.str();
   }
@@ -277,8 +227,6 @@ struct RKVConfig {
     text << "budget=" << budgetFor(prompt) << " window=" << window
          << " buffer=" << buffer << " kernel=" << kernel << " lambda=" << lambda
          << " threshold=" << threshold << " retain=" << retain
-         << " axis=" << name(retain_axis) << " heads=" << name(heads)
-         << " pool=" << name(gqa_pool)
          << " decode=" << (decode_compress ? 1 : 0) << " prompt=" << prompt;
     return text.str();
   }
@@ -450,16 +398,16 @@ inline void rkvMaxPool1d(const float *in, unsigned int n, unsigned int kernel,
 
 /**
  * @brief M3 on packed raw keys. For every KV head: the logits of the a
- * observation queries over the cand candidate keys (/ sqrt(D)), pooled over
- * the GQA group, softmax over the candidates, mean over the observations,
+ * observation queries over the cand candidate keys (/ sqrt(D)), max-pooled
+ * over the GQA group, softmax over the candidates, mean over the observations,
  * then the 1D max-pool (r1_kv.py with compute_attention_scores()).
  * @param obs_q rotated observation queries [a][heads_q * dim], FP32
  * @param out [heads * cand]
  */
 inline void rkvImportancePacked(const float *obs_q, unsigned int a,
                                 unsigned int heads_q, const RKVPacked &key,
-                                unsigned int cand, RKVGqaPool pool,
-                                unsigned int kernel, std::vector<float> &out) {
+                                unsigned int cand, unsigned int kernel,
+                                std::vector<float> &out) {
   const unsigned int heads_kv = key.heads;
   const unsigned int dim = key.dim;
   if (!a || !heads_kv || heads_q % heads_kv || cand > key.rows ||
@@ -489,18 +437,10 @@ inline void rkvImportancePacked(const float *obs_q, unsigned int a,
             if (c >= cand)
               break;
             const float v = lane[l] / root;
-            if (r == 0)
-              pooled[c] = v;
-            else if (pool == RKVGqaPool::Max)
-              pooled[c] = std::max(pooled[c], v);
-            else
-              pooled[c] += v;
+            pooled[c] = r == 0 ? v : std::max(pooled[c], v);
           }
         }
       }
-      if (pool == RKVGqaPool::Mean)
-        for (auto &v : pooled)
-          v /= static_cast<float>(gqa);
       const float top = *std::max_element(pooled.begin(), pooled.end());
       double total = 0.0;
       for (auto &v : pooled) {
@@ -520,11 +460,11 @@ inline void rkvImportancePacked(const float *obs_q, unsigned int a,
 inline void rkvImportance(const float *obs_q, unsigned int a,
                           unsigned int heads_q, const RKVView &key,
                           unsigned int cand, unsigned int heads_kv,
-                          unsigned int head_dim, RKVGqaPool pool,
-                          unsigned int kernel, std::vector<float> &out) {
+                          unsigned int head_dim, unsigned int kernel,
+                          std::vector<float> &out) {
   RKVPacked packed;
   packed.pack(key, cand, heads_kv, head_dim);
-  rkvImportancePacked(obs_q, a, heads_q, packed, cand, pool, kernel, out);
+  rkvImportancePacked(obs_q, a, heads_q, packed, cand, kernel, out);
 }
 
 /**
@@ -537,8 +477,7 @@ inline void rkvImportance(const float *obs_q, unsigned int a,
  * @param out [heads * rows]
  */
 inline void rkvRedundancyPacked(RKVPacked &key, float threshold,
-                                unsigned int beta, RKVRetainAxis axis,
-                                std::vector<float> &out) {
+                                unsigned int beta, std::vector<float> &out) {
   const unsigned int n = key.rows;
   const unsigned int heads = key.heads;
   const unsigned int dim = key.dim;
@@ -633,15 +572,10 @@ inline void rkvRedundancyPacked(RKVPacked &key, float threshold,
     double *c = col.data() + g * n;
     for (unsigned int i = 0; i < n; ++i) {
       const size_t cell = g * n + i;
-      if (axis == RKVRetainAxis::Code) {
-        if (!hits[cell])
-          c[0] -= first[cell];
-        for (unsigned int b = 0; b < hits[cell]; ++b)
-          c[hit_j[cell * beta + b]] -= hit_s[cell * beta + b];
-      } else {
-        for (unsigned int b = 0; b < hits[cell]; ++b)
-          c[i] -= hit_s[cell * beta + b];
-      }
+      if (!hits[cell])
+        c[0] -= first[cell];
+      for (unsigned int b = 0; b < hits[cell]; ++b)
+        c[hit_j[cell * beta + b]] -= hit_s[cell * beta + b];
     }
     double top = -std::numeric_limits<double>::infinity();
     for (unsigned int j = 0; j < n; ++j)
@@ -660,17 +594,16 @@ inline void rkvRedundancyPacked(RKVPacked &key, float threshold,
 inline void rkvRedundancy(const RKVView &key, unsigned int n,
                           unsigned int heads_kv, unsigned int head_dim,
                           float threshold, unsigned int beta,
-                          RKVRetainAxis axis, std::vector<float> &out) {
+                          std::vector<float> &out) {
   RKVPacked packed;
   packed.pack(key, n, heads_kv, head_dim);
-  rkvRedundancyPacked(packed, threshold, beta, axis, out);
+  rkvRedundancyPacked(packed, threshold, beta, out);
 }
 
 /**
  * @brief M5. Z = lambda I - (1 - lambda) R over the candidates [0, n -
- * window); each head keeps its top (budget - window) candidates (ties: the
- * smaller index) and the last window rows, in ascending order. Shared picks
- * one set from the head-mean Z (Alg. 1).
+ * window); each KV head keeps its top (budget - window) candidates (ties: the
+ * smaller index) and the last window rows, in ascending order (r1_kv.py).
  * @param importance [heads_kv * (n - window)], unused when lambda == 0
  * @param redundancy [heads_kv * n], unused when lambda == 1
  */
@@ -678,7 +611,7 @@ inline std::vector<std::vector<unsigned int>>
 rkvSelect(const std::vector<float> &importance,
           const std::vector<float> &redundancy, unsigned int n,
           unsigned int window, unsigned int heads_kv, unsigned int budget,
-          double lambda, RKVHeadSelect heads) {
+          double lambda) {
   std::vector<std::vector<unsigned int>> keep(heads_kv);
   if (n <= budget || window >= budget) {
     for (auto &rows : keep) {
@@ -718,22 +651,10 @@ rkvSelect(const std::vector<float> &importance,
     return order;
   };
   std::vector<float> z(cand);
-  if (heads == RKVHeadSelect::Shared) {
-    for (unsigned int c = 0; c < cand; ++c) {
-      double sum = 0.0;
-      for (unsigned int g = 0; g < heads_kv; ++g)
-        sum += score(g, c);
-      z[c] = static_cast<float>(sum / heads_kv);
-    }
-    const auto rows = top(z);
-    for (auto &kept : keep)
-      kept = rows;
-  } else {
-    for (unsigned int g = 0; g < heads_kv; ++g) {
-      for (unsigned int c = 0; c < cand; ++c)
-        z[c] = score(g, c);
-      keep[g] = top(z);
-    }
+  for (unsigned int g = 0; g < heads_kv; ++g) {
+    for (unsigned int c = 0; c < cand; ++c)
+      z[c] = score(g, c);
+    keep[g] = top(z);
   }
   return keep;
 }
@@ -997,18 +918,18 @@ inline void RKVState::compress(nntrainer::Tensor &key, nntrainer::Tensor &value,
   if (config_.lambda > 0.0) {
     const auto obs = observations();
     rkvImportancePacked(obs.data(), window, heads_q_, packed, cand,
-                        config_.gqa_pool, config_.kernel, importance);
+                        config_.kernel, importance);
   }
   const auto scored = clock::now();
   std::vector<float> redundancy;
   if (config_.lambda < 1.0)
     rkvRedundancyPacked(packed, static_cast<float>(config_.threshold),
-                        config_.retain, config_.retain_axis, redundancy);
+                        config_.retain, redundancy);
   const auto similar = clock::now();
   packed = RKVPacked();
 
   const auto keep = rkvSelect(importance, redundancy, n, window, heads_kv_,
-                              budget_, config_.lambda, config_.heads);
+                              budget_, config_.lambda);
 
   const RKVView view = RKVView::of(key);
   if (RKVView::of(value).dtype != view.dtype)

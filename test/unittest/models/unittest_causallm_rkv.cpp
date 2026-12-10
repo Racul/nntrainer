@@ -29,9 +29,6 @@
 namespace {
 
 using causallm::RKVConfig;
-using causallm::RKVGqaPool;
-using causallm::RKVHeadSelect;
-using causallm::RKVRetainAxis;
 using causallm::RKVState;
 using causallm::RKVView;
 
@@ -94,15 +91,13 @@ std::vector<double> referencePool(const std::vector<double> &in,
 
 /**
  * @brief r1_kv.py importance with compute_attention_scores() in double:
- * explicit logits, group max/mean, softmax over the candidates, mean over
+ * explicit logits, group max, softmax over the candidates, mean over
  * the observations, then the max-pool. q: [a][Hq * D], k: [rows][Hkv * D].
  */
-std::vector<double> referenceImportance(const std::vector<float> &q,
-                                        const std::vector<float> &k,
-                                        unsigned int a, unsigned int heads_q,
-                                        unsigned int heads_kv, unsigned int dim,
-                                        unsigned int cand, RKVGqaPool pool,
-                                        unsigned int kernel) {
+std::vector<double>
+referenceImportance(const std::vector<float> &q, const std::vector<float> &k,
+                    unsigned int a, unsigned int heads_q, unsigned int heads_kv,
+                    unsigned int dim, unsigned int cand, unsigned int kernel) {
   const unsigned int gqa = heads_q / heads_kv;
   std::vector<double> out;
   for (unsigned int g = 0; g < heads_kv; ++g) {
@@ -110,9 +105,7 @@ std::vector<double> referenceImportance(const std::vector<float> &q,
     for (unsigned int s = 0; s < a; ++s) {
       std::vector<double> logit(cand);
       for (unsigned int c = 0; c < cand; ++c) {
-        double pooled = pool == RKVGqaPool::Max
-                          ? -std::numeric_limits<double>::infinity()
-                          : 0.0;
+        double pooled = -std::numeric_limits<double>::infinity();
         for (unsigned int r = 0; r < gqa; ++r) {
           const unsigned int h = g * gqa + r;
           double dot = 0.0;
@@ -120,8 +113,7 @@ std::vector<double> referenceImportance(const std::vector<float> &q,
             dot += static_cast<double>(q[(s * heads_q + h) * dim + d]) *
                    k[(c * heads_kv + g) * dim + d];
           dot /= std::sqrt(static_cast<double>(dim));
-          pooled = pool == RKVGqaPool::Max ? std::max(pooled, dot)
-                                           : pooled + dot / gqa;
+          pooled = std::max(pooled, dot);
         }
         logit[c] = pooled;
       }
@@ -142,13 +134,12 @@ std::vector<double> referenceImportance(const std::vector<float> &q,
 
 /**
  * @brief cal_similarity() ported as is, with the n x n matrix. beta
- * generalizes retain_direction="last"; the paper axis drops the retained
- * entries from token i's own row mean (Eq. 6, Alg. 1).
+ * generalizes retain_direction="last".
  */
 std::vector<double> referenceRedundancy(const std::vector<float> &k,
                                         unsigned int n, unsigned int heads_kv,
                                         unsigned int dim, float threshold,
-                                        unsigned int beta, RKVRetainAxis axis) {
+                                        unsigned int beta) {
   std::vector<double> out;
   for (unsigned int g = 0; g < heads_kv; ++g) {
     std::vector<std::vector<float>> unit(n, std::vector<float>(dim));
@@ -179,27 +170,17 @@ std::vector<double> referenceRedundancy(const std::vector<float> &k,
       for (unsigned int j = n; j-- > 0 && retained.size() < beta;)
         if (sim[i][j] > threshold)
           retained.push_back(j);
-      if (axis == RKVRetainAxis::Code) {
-        if (retained.empty())
-          zeroed[i][0] = 0.0;
-        for (auto j : retained)
-          zeroed[i][j] = 0.0;
-      } else {
-        double row = 0.0;
-        for (unsigned int j = 0; j < n; ++j)
-          row += sim[i][j];
-        for (auto j : retained)
-          row -= sim[i][j];
-        mean[i] = row / n;
-      }
+      if (retained.empty())
+        zeroed[i][0] = 0.0;
+      for (auto j : retained)
+        zeroed[i][j] = 0.0;
     }
-    if (axis == RKVRetainAxis::Code)
-      for (unsigned int j = 0; j < n; ++j) {
-        double column = 0.0;
-        for (unsigned int i = 0; i < n; ++i)
-          column += zeroed[i][j];
-        mean[j] = column / n;
-      }
+    for (unsigned int j = 0; j < n; ++j) {
+      double column = 0.0;
+      for (unsigned int i = 0; i < n; ++i)
+        column += zeroed[i][j];
+      mean[j] = column / n;
+    }
     const double top = *std::max_element(mean.begin(), mean.end());
     double total = 0.0;
     for (auto &v : mean) {
@@ -256,16 +237,6 @@ const float kGoldenImportanceMax[] = {
   0.0559940264f, 0.0527123064f, 0.0527123064f, 0.0527123064f, 0.0527123064f,
   0.0573234931f, 0.0573234931f, 0.0577425994f, 0.0577425994f, 0.0657076612f,
   0.0657076612f, 0.0657076612f, 0.0657076612f, 0.0657076612f, 0.0657076612f,
-};
-const float kGoldenImportanceMean[] = {
-  0.0535249971f, 0.0593309328f, 0.0593309328f, 0.0593309328f, 0.0593309328f,
-  0.0593309328f, 0.0593309328f, 0.0593309328f, 0.0622119457f, 0.0622119457f,
-  0.0622119457f, 0.0622119457f, 0.0622119457f, 0.0622119457f, 0.0622119457f,
-  0.0566594489f, 0.0566594489f, 0.0554884374f, 0.0554884374f, 0.0533123314f,
-  0.05370792f,   0.05370792f,   0.05370792f,   0.05370792f,   0.05370792f,
-  0.05370792f,   0.05370792f,   0.05370792f,   0.05370792f,   0.05370792f,
-  0.0547742099f, 0.0547742099f, 0.0555340908f, 0.0555340908f, 0.0611305274f,
-  0.0611305274f, 0.0611305274f, 0.0611305274f, 0.0611305274f, 0.0611305274f,
 };
 const float kGoldenRedundancy05[] = {
   0.0435269512f, 0.041384317f,  0.0415204167f, 0.0396998413f, 0.0395892821f,
@@ -435,12 +406,9 @@ TEST(RKVTest, ConfigParseValidateRoundTrip) {
   config.set("window", "16");
   config.set("buffer", "64");
   config.set("kernel", "5");
-  config.set("gqa_pool", "\"mean\"");
-  config.set("threshold", "0.25");
+  config.set("threshold", "\"0.25\"");
   config.set("retain", "2");
-  config.set("retain_axis", "paper");
   config.set("lambda", "0.3");
-  config.set("heads", "shared");
   config.set("decode_compress", "false");
   config.validate();
   const auto parsed = RKVConfig::parse(config.serialize());
@@ -450,12 +418,9 @@ TEST(RKVTest, ConfigParseValidateRoundTrip) {
   EXPECT_EQ(parsed.window, 16u);
   EXPECT_EQ(parsed.buffer, 64u);
   EXPECT_EQ(parsed.kernel, 5u);
-  EXPECT_EQ(parsed.gqa_pool, RKVGqaPool::Mean);
   EXPECT_DOUBLE_EQ(parsed.threshold, 0.25);
   EXPECT_EQ(parsed.retain, 2u);
-  EXPECT_EQ(parsed.retain_axis, RKVRetainAxis::Paper);
   EXPECT_DOUBLE_EQ(parsed.lambda, 0.3);
-  EXPECT_EQ(parsed.heads, RKVHeadSelect::Shared);
   EXPECT_FALSE(parsed.decode_compress);
   // The property value must stay one token for getKeyValue().
   EXPECT_EQ(config.serialize().find('='), std::string::npos);
@@ -465,8 +430,7 @@ TEST(RKVTest, ConfigParseValidateRoundTrip) {
   defaults.set("ratio", "0.9");
   EXPECT_EQ(defaults.describe(2044),
             "ratio=0.9 budget=204 window=8 buffer=128 kernel=7 lambda=0.1 "
-            "threshold=0.5 retain=1 axis=code heads=per_kv_head pool=max "
-            "decode=1 prompt=2044");
+            "threshold=0.5 retain=1 decode=1 prompt=2044");
   RKVConfig fixed;
   fixed.set("budget", "256");
   EXPECT_EQ(RKVConfig::parse(fixed.serialize()).budget, 256u);
@@ -492,9 +456,6 @@ TEST(RKVTest, ConfigParseValidateRoundTrip) {
     {{"ratio", "0.5"}, {"threshold", "1.5"}},
     {{"ratio", "0.5"}, {"retain", "0"}},
     {{"ratio", "0.5"}, {"retain", "-1"}},
-    {{"ratio", "0.5"}, {"gqa_pool", "sum"}},
-    {{"ratio", "0.5"}, {"retain_axis", "row"}},
-    {{"ratio", "0.5"}, {"heads", "all"}},
     {{"ratio", "0.5"}, {"decode_compress", "yes"}},
     {{"ratio", "0.5"}, {"window_size", "8"}},
     {{"ratio", "abc"}},
@@ -502,6 +463,18 @@ TEST(RKVTest, ConfigParseValidateRoundTrip) {
   for (const auto &settings : bad)
     EXPECT_THROW(configOf(settings), std::invalid_argument)
       << (settings.empty() ? std::string("{}") : settings.back().first);
+}
+
+/**
+ * @brief Settings no measured run used are not accepted, whatever the value.
+ */
+TEST(RKVTest, RejectsRemovedSettings_n) {
+  for (const auto &item : std::vector<std::pair<std::string, std::string>>{
+         {"gqa_pool", "max"},
+         {"retain_axis", "code"},
+         {"heads", "per_kv_head"}})
+    EXPECT_THROW(configOf({{"ratio", "0.5"}, item}), std::invalid_argument)
+      << item.first;
 }
 
 /**
@@ -558,8 +531,7 @@ TEST(RKVTest, ObservationRing) {
 }
 
 /**
- * @brief Importance equals the explicit-logit reference for both GQA pools,
- * and the two pools differ.
+ * @brief Importance equals the explicit-logit reference.
  */
 TEST(RKVTest, ImportanceMatchesReference) {
   constexpr unsigned int hq = 4, hkv = 2, dim = 16, n = 40, a = 8;
@@ -567,19 +539,13 @@ TEST(RKVTest, ImportanceMatchesReference) {
   const auto q = randomValues(a * hq * dim, 11, 2.0f);
   const auto k = randomValues(n * hkv * dim, 12, 2.0f);
   for (unsigned int kernel : {1u, 7u}) {
-    std::vector<float> by_pool[2];
-    for (auto pool : {RKVGqaPool::Max, RKVGqaPool::Mean}) {
-      std::vector<float> out;
-      causallm::rkvImportance(q.data(), a, hq, viewOf(k, hkv * dim), cand, hkv,
-                              dim, pool, kernel, out);
-      const auto ref =
-        referenceImportance(q, k, a, hq, hkv, dim, cand, pool, kernel);
-      ASSERT_EQ(out.size(), ref.size());
-      for (size_t i = 0; i < out.size(); ++i)
-        EXPECT_NEAR(out[i], ref[i], 1e-5 * std::abs(ref[i]) + 1e-9) << i;
-      by_pool[pool == RKVGqaPool::Max ? 0 : 1] = out;
-    }
-    EXPECT_NE(by_pool[0], by_pool[1]);
+    std::vector<float> out;
+    causallm::rkvImportance(q.data(), a, hq, viewOf(k, hkv * dim), cand, hkv,
+                            dim, kernel, out);
+    const auto ref = referenceImportance(q, k, a, hq, hkv, dim, cand, kernel);
+    ASSERT_EQ(out.size(), ref.size());
+    for (size_t i = 0; i < out.size(); ++i)
+      EXPECT_NEAR(out[i], ref[i], 1e-5 * std::abs(ref[i]) + 1e-9) << i;
   }
 }
 
@@ -636,58 +602,36 @@ TEST(RKVTest, RedundancyMatchesFullMatrix) {
       }
     }
     for (float threshold : {0.5f, 0.95f, 0.1f, -0.2f})
-      for (unsigned int beta : {1u, 2u})
-        for (auto axis : {RKVRetainAxis::Code, RKVRetainAxis::Paper}) {
-          std::vector<float> out;
-          causallm::rkvRedundancy(viewOf(k, hkv * dim), n, hkv, dim, threshold,
-                                  beta, axis, out);
-          const auto ref =
-            referenceRedundancy(k, n, hkv, dim, threshold, beta, axis);
-          ASSERT_EQ(out.size(), ref.size());
-          double worst = 0.0;
-          for (size_t i = 0; i < out.size(); ++i)
-            worst = std::max(worst, std::abs(out[i] - ref[i]));
-          EXPECT_LE(worst, 1e-6)
-            << "n=" << n << " T=" << threshold << " beta=" << beta;
-        }
+      for (unsigned int beta : {1u, 2u}) {
+        std::vector<float> out;
+        causallm::rkvRedundancy(viewOf(k, hkv * dim), n, hkv, dim, threshold,
+                                beta, out);
+        const auto ref = referenceRedundancy(k, n, hkv, dim, threshold, beta);
+        ASSERT_EQ(out.size(), ref.size());
+        double worst = 0.0;
+        for (size_t i = 0; i < out.size(); ++i)
+          worst = std::max(worst, std::abs(out[i] - ref[i]));
+        EXPECT_LE(worst, 1e-6)
+          << "n=" << n << " T=" << threshold << " beta=" << beta;
+      }
   }
 }
 
 /**
- * @brief Code and paper axes follow their own definitions and differ: on the
- * code axis the newest of three copies is the least redundant.
+ * @brief The newest of three copies is the least redundant (the code retains
+ * the most recent similar key).
  */
-TEST(RKVTest, RedundancyRetainAxes) {
+TEST(RKVTest, RedundancyRetainsNewestCopy) {
   constexpr unsigned int n = 20, hkv = 1, dim = 64;
   auto k = randomValues(n * dim, 5);
   for (unsigned int copy : {8u, 14u})
     for (unsigned int d = 0; d < dim; ++d)
       k[copy * dim + d] = k[2 * dim + d];
-  std::vector<float> code, paper;
-  for (unsigned int beta : {1u, 2u}) {
-    causallm::rkvRedundancy(viewOf(k, dim), n, hkv, dim, 0.9f, beta,
-                            RKVRetainAxis::Code, code);
-    causallm::rkvRedundancy(viewOf(k, dim), n, hkv, dim, 0.9f, beta,
-                            RKVRetainAxis::Paper, paper);
-    const auto code_ref =
-      referenceRedundancy(k, n, hkv, dim, 0.9f, beta, RKVRetainAxis::Code);
-    const auto paper_ref =
-      referenceRedundancy(k, n, hkv, dim, 0.9f, beta, RKVRetainAxis::Paper);
-    for (unsigned int j = 0; j < n; ++j) {
-      EXPECT_NEAR(code[j], code_ref[j], 1e-6);
-      EXPECT_NEAR(paper[j], paper_ref[j], 1e-6);
-    }
-    EXPECT_NE(code, paper);
-  }
-  // beta = 1, code axis: rows 2 and 8 retain 14, row 14 retains 8.
-  causallm::rkvRedundancy(viewOf(k, dim), n, hkv, dim, 0.9f, 1,
-                          RKVRetainAxis::Code, code);
+  std::vector<float> code;
+  // beta = 1: rows 2 and 8 retain 14, row 14 retains 8.
+  causallm::rkvRedundancy(viewOf(k, dim), n, hkv, dim, 0.9f, 1, code);
   EXPECT_LT(code[14], code[8]);
   EXPECT_LT(code[8], code[2]);
-  causallm::rkvRedundancy(viewOf(k, dim), n, hkv, dim, 0.9f, 1,
-                          RKVRetainAxis::Paper, paper);
-  EXPECT_NEAR(paper[14], paper[8], 1e-7);
-  EXPECT_NEAR(paper[8], paper[2], 1e-7);
 }
 
 /**
@@ -707,9 +651,8 @@ TEST(RKVTest, SelectTopKPerHead) {
   importance[cand + 3] = importance[cand + 30] = 5.0f;
   redundancy[n + 3] = redundancy[n + 30] = 0.0f;
   for (double lambda : {0.1, 0.5}) {
-    const auto keep =
-      causallm::rkvSelect(importance, redundancy, n, window, hkv, budget,
-                          lambda, RKVHeadSelect::PerKVHead);
+    const auto keep = causallm::rkvSelect(importance, redundancy, n, window,
+                                          hkv, budget, lambda);
     ASSERT_EQ(keep.size(), hkv);
     for (unsigned int g = 0; g < hkv; ++g) {
       std::vector<double> z(cand);
@@ -725,36 +668,10 @@ TEST(RKVTest, SelectTopKPerHead) {
   for (unsigned int c = 0; c < budget - window - 1; ++c)
     tied_i[c] = 1.0f;
   tied_i[30] = tied_i[35] = 0.5f;
-  const auto keep = causallm::rkvSelect(tied_i, tied_r, n, window, hkv, budget,
-                                        1.0, RKVHeadSelect::PerKVHead);
+  const auto keep =
+    causallm::rkvSelect(tied_i, tied_r, n, window, hkv, budget, 1.0);
   EXPECT_NE(std::find(keep[0].begin(), keep[0].end(), 30u), keep[0].end());
   EXPECT_EQ(std::find(keep[0].begin(), keep[0].end(), 35u), keep[0].end());
-}
-
-/**
- * @brief Shared selection (Alg. 1): every head keeps the top of the
- * head-mean Z.
- */
-TEST(RKVTest, SelectSharedHeads) {
-  constexpr unsigned int hkv = 4, n = 40, window = 4, budget = 16;
-  constexpr unsigned int cand = n - window;
-  const auto importance = randomValues(hkv * cand, 31);
-  const auto redundancy = randomValues(hkv * n, 32);
-  const auto keep = causallm::rkvSelect(importance, redundancy, n, window, hkv,
-                                        budget, 0.1, RKVHeadSelect::Shared);
-  std::vector<double> mean(cand, 0.0);
-  for (unsigned int c = 0; c < cand; ++c) {
-    for (unsigned int g = 0; g < hkv; ++g)
-      mean[c] += 0.1f * importance[g * cand + c] - 0.9f * redundancy[g * n + c];
-    mean[c] /= hkv;
-  }
-  const auto expected = referenceTop(mean, budget - window, n);
-  for (unsigned int g = 0; g < hkv; ++g)
-    EXPECT_EQ(keep[g], expected);
-  const auto per_head =
-    causallm::rkvSelect(importance, redundancy, n, window, hkv, budget, 0.1,
-                        RKVHeadSelect::PerKVHead);
-  EXPECT_NE(per_head, keep);
 }
 
 /**
@@ -769,9 +686,8 @@ TEST(RKVTest, SelectKeepsWindow) {
     for (unsigned int r = cand; r < n; ++r)
       redundancy[g * n + r] = 1e6f;
   for (double lambda : {0.0, 0.1, 1.0}) {
-    const auto keep =
-      causallm::rkvSelect(importance, redundancy, n, window, hkv, budget,
-                          lambda, RKVHeadSelect::PerKVHead);
+    const auto keep = causallm::rkvSelect(importance, redundancy, n, window,
+                                          hkv, budget, lambda);
     for (unsigned int g = 0; g < hkv; ++g) {
       ASSERT_EQ(keep[g].size(), budget);
       for (unsigned int r = cand; r < n; ++r)
@@ -779,9 +695,8 @@ TEST(RKVTest, SelectKeepsWindow) {
     }
   }
   // Nothing to drop: every row stays.
-  const auto all =
-    causallm::rkvSelect(importance, redundancy, budget, window, hkv, budget,
-                        0.1, RKVHeadSelect::PerKVHead);
+  const auto all = causallm::rkvSelect(importance, redundancy, budget, window,
+                                       hkv, budget, 0.1);
   std::vector<unsigned int> rows(budget);
   std::iota(rows.begin(), rows.end(), 0u);
   EXPECT_EQ(all[0], rows);
@@ -798,11 +713,9 @@ TEST(RKVTest, LambdaOneEqualsSnapKV) {
   const auto k = randomValues(n * hkv * dim, 42, 2.0f);
   std::vector<float> importance;
   causallm::rkvImportance(q.data(), a, hq, viewOf(k, hkv * dim), cand, hkv, dim,
-                          RKVGqaPool::Max, 7, importance);
-  const auto keep = causallm::rkvSelect(importance, {}, n, a, hkv, budget, 1.0,
-                                        RKVHeadSelect::PerKVHead);
-  const auto ref =
-    referenceImportance(q, k, a, hq, hkv, dim, cand, RKVGqaPool::Max, 7);
+                          7, importance);
+  const auto keep = causallm::rkvSelect(importance, {}, n, a, hkv, budget, 1.0);
+  const auto ref = referenceImportance(q, k, a, hq, hkv, dim, cand, 7);
   for (unsigned int g = 0; g < hkv; ++g) {
     // Valid top-k of the reference scores (plateaus of the max-pool tie).
     std::vector<bool> kept(cand, false);
@@ -827,16 +740,15 @@ TEST(RKVTest, LambdaOneEqualsSnapKV) {
 TEST(RKVTest, LambdaZeroUsesRedundancyOnly) {
   constexpr unsigned int hkv = 2, n = 40, window = 8, budget = 16;
   const auto redundancy = randomValues(hkv * n, 51);
-  const auto keep = causallm::rkvSelect({}, redundancy, n, window, hkv, budget,
-                                        0.0, RKVHeadSelect::PerKVHead);
+  const auto keep =
+    causallm::rkvSelect({}, redundancy, n, window, hkv, budget, 0.0);
   for (unsigned int g = 0; g < hkv; ++g) {
     std::vector<double> z(n - window);
     for (unsigned int c = 0; c < n - window; ++c)
       z[c] = -redundancy[g * n + c];
     EXPECT_EQ(keep[g], referenceTop(z, budget - window, n));
   }
-  EXPECT_THROW(causallm::rkvSelect({}, redundancy, n, window, hkv, budget, 0.1,
-                                   RKVHeadSelect::PerKVHead),
+  EXPECT_THROW(causallm::rkvSelect({}, redundancy, n, window, hkv, budget, 0.1),
                std::invalid_argument);
 }
 
@@ -973,29 +885,22 @@ TEST(RKVTest, R1KVGolden) {
        {nntrainer::Tdatatype::FP32, nntrainer::Tdatatype::UINT16}) {
     const auto key = makeTensor(in.k, kGN, kGHkv * kGD, dtype);
     const auto view = RKVView::of(key);
-    std::vector<float> imax, imean, red;
+    std::vector<float> imax, red;
     causallm::rkvImportance(in.q.data(), kGA, kGHq, view, kGCand, kGHkv, kGD,
-                            RKVGqaPool::Max, kGKernel, imax);
-    causallm::rkvImportance(in.q.data(), kGA, kGHq, view, kGCand, kGHkv, kGD,
-                            RKVGqaPool::Mean, kGKernel, imean);
-    causallm::rkvRedundancy(view, kGN, kGHkv, kGD, 0.5f, 1, RKVRetainAxis::Code,
-                            red);
+                            kGKernel, imax);
+    causallm::rkvRedundancy(view, kGN, kGHkv, kGD, 0.5f, 1, red);
     ASSERT_EQ(imax.size(), kGHkv * kGCand);
-    for (size_t i = 0; i < imax.size(); ++i) {
+    for (size_t i = 0; i < imax.size(); ++i)
       EXPECT_NEAR(imax[i], kGoldenImportanceMax[i], 1e-5 * imax[i]) << i;
-      EXPECT_NEAR(imean[i], kGoldenImportanceMean[i], 1e-5 * imean[i]) << i;
-    }
     for (unsigned int g = 0; g < kGHkv; ++g)
       for (unsigned int c = 0; c < kGCand; ++c) {
         const float z = imax[g * kGCand + c] * 0.1f -
                         red[g * kGN + c] * static_cast<float>(1.0 - 0.1);
         EXPECT_NEAR(z, kGoldenScore[g * kGCand + c], 1e-6) << g << " " << c;
       }
-    EXPECT_EQ(causallm::rkvSelect(imax, red, kGN, kGA, kGHkv, kGBudget, 0.1,
-                                  RKVHeadSelect::PerKVHead),
+    EXPECT_EQ(causallm::rkvSelect(imax, red, kGN, kGA, kGHkv, kGBudget, 0.1),
               kGoldenKeepR1KV);
-    EXPECT_EQ(causallm::rkvSelect(imax, red, kGN, kGA, kGHkv, kGBudget, 1.0,
-                                  RKVHeadSelect::PerKVHead),
+    EXPECT_EQ(causallm::rkvSelect(imax, red, kGN, kGA, kGHkv, kGBudget, 1.0),
               kGoldenKeepSnapKV);
 
     // The same compression through the layer state (prefill of 24 rows
@@ -1036,7 +941,7 @@ TEST(RKVTest, CalSimilarityGolden) {
         std::pair<float, const float *>{0.2f, kGoldenRedundancy02}}) {
     std::vector<float> red;
     causallm::rkvRedundancy(viewOf(in.k, kGHkv * kGD), kGN, kGHkv, kGD,
-                            item.first, 1, RKVRetainAxis::Code, red);
+                            item.first, 1, red);
     ASSERT_EQ(red.size(), kGHkv * kGN);
     for (size_t i = 0; i < red.size(); ++i)
       EXPECT_NEAR(red[i], item.second[i], 1e-5 * item.second[i])
@@ -1190,16 +1095,13 @@ TEST(RKVModelTest, KeepAndCoveringBudgetMatchBaseline) {
 TEST(RKVModelTest, CompressesAndGenerates) {
   const causallm::json base = {{"budget", 8}, {"window", 4}, {"buffer", 2}};
   std::vector<causallm::json> settings;
-  for (double lambda : {0.0, 0.1, 1.0})
-    for (const char *heads : {"per_kv_head", "shared"}) {
-      auto s = base;
-      s["lambda"] = lambda;
-      s["heads"] = heads;
-      settings.push_back(s);
-    }
+  for (double lambda : {0.0, 0.1, 1.0}) {
+    auto s = base;
+    s["lambda"] = lambda;
+    settings.push_back(s);
+  }
   for (const auto &extra :
-       {causallm::json{{"retain_axis", "paper"}, {"retain", 2}},
-        causallm::json{{"gqa_pool", "mean"}, {"threshold", 0.2}},
+       {causallm::json{{"retain", 2}}, causallm::json{{"threshold", 0.2}},
         causallm::json{{"decode_compress", false}},
         causallm::json{{"kernel", 1}}}) {
     auto s = base;
