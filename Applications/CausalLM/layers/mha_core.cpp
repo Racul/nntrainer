@@ -1296,7 +1296,7 @@ void MHACoreLayer::forwardCompactKV(nntrainer::RunLayerContext &context,
   auto &state = compact_kv_.cache;
   const auto max_step =
     std::get<nntrainer::props::MaxTimestep>(mha_core_props).get();
-  const auto max_new = std::get<props::MaxNewTokens>(mha_core_props).get();
+  const auto max_new = compact_kv_.max_new;
   // Same engine rule as causallm_engine(), which the model-level check uses:
   // with OpenCL an unset NNTR_ENGINE means gpu, without it only cuda leaves
   // the CPU.

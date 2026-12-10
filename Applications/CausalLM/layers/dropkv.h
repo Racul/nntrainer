@@ -28,6 +28,7 @@ public:
   DropKVConfig config;
   CompactKVCache cache;
   bool active = false;
+  unsigned int max_new = 0; ///< generation reserve of the current run
   bool enabled() const { return active; }
   bool consumeProperty(const std::string &key, const std::string &value) {
     if (key.compare(0, 7, "dropkv_") != 0)
@@ -44,6 +45,8 @@ public:
       config.kernel = kvUnsigned(value);
     else if (key == "dropkv_layer")
       cache.layer = kvUnsigned(value);
+    else if (key == "dropkv_max_new_tokens")
+      max_new = kvUnsigned(value);
     else if (key == "dropkv_prompt_length") {
       config.validate();
       cache.reset(kvUnsigned(value));

@@ -1568,16 +1568,21 @@ void CausalLM::run(const WSTR prompt, bool do_sample, const WSTR system_prompt,
   unsigned int init_len = init_input.size();
   if (!compact_kv_properties_.empty()) {
     if (!init_len || performance_metrics.prompt_truncated_tokens ||
+        unlimited_generation ||
         static_cast<uint64_t>(init_len) + reserved_for_generation >
           std::min<uint64_t>(MAX_SEQ_LEN, MAX_POSITION_EMBEDDINGS))
       throw std::invalid_argument(
-        "Compressed KV prompt exceeds the full-prefill plane or logical limit");
+        "Compressed KV requires bounded generation and a prompt within the "
+        "full-prefill plane and logical limit");
     unsigned int count = 0;
     model->forEachLayer(
       [&](ml::train::Layer &layer, nntrainer::RunLayerContext &, void *) {
         if (layer.getType() == MHACoreLayer::type) {
+          // The reserve is per run: setNumToGenerate() may change it after
+          // the graph was built.
           layer.setProperty(
-            {"dropkv_prompt_length=" + std::to_string(init_len)});
+            {"dropkv_max_new_tokens=" + std::to_string(reserved_for_generation),
+             "dropkv_prompt_length=" + std::to_string(init_len)});
           ++count;
         }
       },
