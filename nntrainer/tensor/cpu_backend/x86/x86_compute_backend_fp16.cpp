@@ -293,6 +293,13 @@ void compute_rotary_embedding_value(unsigned int dim, unsigned int half_,
   __fallback_compute_rotary_embedding_value(dim, half_, w, in, out, cos_, sin_);
 }
 
+void compute_rotary_emb_value(unsigned int width, unsigned int dim,
+                              unsigned int half_, _FP16 *inout, _FP16 *output,
+                              const _FP16 *cos_, const _FP16 *sin_) {
+  __fallback_compute_rotary_emb_value(width, dim, half_, inout, output, cos_,
+                                      sin_);
+}
+
 void swiglu(const unsigned int N, _FP16 *X, _FP16 *Y, _FP16 *Z) {
   __fallback_swiglu(N, X, Y, Z);
 }
@@ -340,6 +347,12 @@ void rms_norm_wrt_width_fp16_intrinsic(const _FP16 *__restrict X,
                                        _FP16 *__restrict Y, size_t H, size_t W,
                                        float epsilon) {
   __fallback_rms_norm_wrt_width_fp16_intrinsic<_FP16>(X, Y, H, W, epsilon);
+}
+
+void layernorm_wrt_width_fp16(const _FP16 *X, const _FP16 *__restrict gamma,
+                              const _FP16 *__restrict beta, _FP16 *Y, size_t H,
+                              size_t W, float epsilon) {
+  __fallback_layernorm_wrt_width_fp16(X, gamma, beta, Y, H, W, epsilon);
 }
 
 void nntr_quant_qs4cx_f32(size_t n, size_t k, void *rhs_native_mtx_f32,

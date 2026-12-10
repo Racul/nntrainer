@@ -48,11 +48,18 @@
 
 %endif # 0%{tizen_version_major}%{tizen_version_minor} >= 65
 
-%define enable_fp16 0
-### nntrainer fp16 implementation relies on NEON, which requires armv8.2-a
+### Float16 support. Off by default; enable from gbs: --define "enable_fp16 1"
+### (1/0 or true/false). nntrainer fp16 relies on NEON, which needs armv8.2-a
 ### armv7l Tizen: do not support fp16 neon.
-### aarch64 Tizen: uses armv8.0a. no fp16 neon.
+### aarch64 Tizen: builds armv8.2-a+dotprod+i8mm; enable_fp16 adds +fp16.
 ### x86/x64 Tizen: it has gcc9. x86 requires gcc >= 12 for fp16
+%{!?enable_fp16:%global enable_fp16 0}
+%if "%{enable_fp16}" == "true"
+%global enable_fp16 1
+%endif
+%if "%{enable_fp16}" == "false"
+%global enable_fp16 0
+%endif
 
 ## Float16 support
 %if 0%{?enable_fp16}
@@ -60,6 +67,23 @@
 %else
 %define fp16_support -Denable-fp16=false
 %endif # enable_fp16
+
+## ARM base ISA and per-extension ISA toggles.
+## meson composes the -march flag from arm-arch + each extension toggle, so
+## every option below can be turned on/off individually from gbs, e.g.:
+##   gbs build --define "arm_arch armv8.2-a"     # base ISA: armv7-a / armv8-a / armv8.2-a
+##   gbs build --define "enable_sve true"        # extensions take true / false
+## Extension toggles take only true / false (meson rejects 1 / 0), unlike
+## enable_fp16 above, which also takes 1 / 0.
+## Only options given via --define are passed; defaults live in meson_options.txt
+## (arm-arch=auto: armv8.2-a+dotprod+i8mm on aarch64, armv7-a+neon on armv7l).
+## On aarch64 the optflags -march/-mcpu/-mfpu are always stripped in the build
+## section, so meson's -march decides the ISA. armv7l keeps the optflags ISA,
+## so arm_arch / enable_neon have no effect there.
+## An armv8.0 package, for example, takes
+##   --define "arm_arch armv8-a" --define "enable_dotprod false"
+##   --define "enable_i8mm false"
+%define arm_isa_support %{?arm_arch:-Darm-arch=%{arm_arch}} %{?enable_neon:-Denable-neon=%{enable_neon}} %{?enable_dotprod:-Denable-dotprod=%{enable_dotprod}} %{?enable_i8mm:-Denable-i8mm=%{enable_i8mm}} %{?enable_fp16fml:-Denable-fp16fml=%{enable_fp16fml}} %{?enable_sve:-Denable-sve=%{enable_sve}} %{?enable_sve2:-Denable-sve2=%{enable_sve2}} %{?enable_sme:-Denable-sme=%{enable_sme}} %{?enable_sme2:-Denable-sme2=%{enable_sme2}}
 
 
 ## GPU flag
@@ -423,9 +447,13 @@ export CFLAGS+=" -fprofile-arcs -ftest-coverage"
 export CXXFLAGS+=" -fprofile-arcs -ftest-coverage"
 %endif
 
-%if 0%{?enable_fp16}
-export CFLAGS+=" -march=armv8.2-a+fp16+dotprod+i8mm"
-export CXXFLAGS+=" -march=armv8.2-a+fp16+dotprod+i8mm"
+# Tizen optflags carry -march/-mcpu/-mfpu, which come after meson's project
+# args and win. Strip them on aarch64 so meson composes the ISA flags and picks
+# the sources from them. armv7l has no per-extension sources, so it keeps the
+# optflags ISA. Subprojects and meson probes build at the toolchain default.
+%ifarch aarch64
+CFLAGS=`echo $CFLAGS | sed -E "s/(^|[[:space:]])-m(arch|cpu|fpu)=[^[:space:]]*/\\1/g"`
+CXXFLAGS=`echo $CXXFLAGS | sed -E "s/(^|[[:space:]])-m(arch|cpu|fpu)=[^[:space:]]*/\\1/g"`
 %endif
 
 # Add backward competibility for tizen < 6
@@ -450,7 +478,7 @@ meson --buildtype=plain --prefix=%{_prefix} --sysconfdir=%{_sysconfdir} \
       %{enable_reduce_tolerance} %{configure_subplugin_install_path} %{enable_debug} \
       -Dml-api-support=enabled -Denable-nnstreamer-tensor-filter=enabled \
       -Denable-nnstreamer-tensor-trainer=enabled -Denable-capi=enabled \
-      %{fp16_support} %{opencl_support} build --wrap-mode=nodownload
+      %{fp16_support} %{arm_isa_support} %{opencl_support} build --wrap-mode=nodownload
 
 ninja -C build %{?_smp_mflags}
 
@@ -615,6 +643,8 @@ cp -r result %{buildroot}%{_datadir}/nntrainer/unittest/
 %{_includedir}/nntrainer/neon_mathfun.h
 %{_includedir}/nntrainer/neon_mathfun.hxx
 %{_includedir}/nntrainer/matrix_transpose_neon.h
+# KleidiAI is built (and its headers installed) only with dotprod
+%if "%{?enable_dotprod}" != "false"
 %{_includedir}/nntrainer/kai_matmul_clamp_f32_qai8dxp_qsi4cxp_interface.h
 %{_includedir}/nntrainer/kai_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod.h
 %{_includedir}/nntrainer/kai_matmul_clamp_f32_qai8dxp1x8_qsi4cxp4x8_1x4x32_neon_dotprod.h
@@ -630,31 +660,33 @@ cp -r result %{buildroot}%{_datadir}/nntrainer/unittest/
 %{_includedir}/nntrainer/kai_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod.h
 %{_includedir}/nntrainer/kai_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod.h
 %{_includedir}/nntrainer/kai_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm.h
-%{_includedir}/nntrainer/kai_matmul_clamp_f32_qsi8d32p_qsi4c32p_interface.h
-%{_includedir}/nntrainer/kai_matmul_clamp_f32_qsi8d32p1x4_qsi4c32p4x4_1x4_neon_dotprod.h
-%{_includedir}/nntrainer/kai_matmul_clamp_f32_qsi8d32p1x8_qsi4c32p4x8_1x4x32_neon_dotprod.h
-%{_includedir}/nntrainer/kai_matmul_clamp_f32_qsi8d32p4x4_qsi4c32p4x4_16x4_neon_dotprod.h
-%{_includedir}/nntrainer/kai_matmul_clamp_f32_qsi8d32p4x8_qsi4c32p4x8_8x4x32_neon_i8mm.h
-%{_includedir}/nntrainer/kai_matmul_clamp_f32_qsi8d32p4x8_qsi4c32p4x8_16x4_neon_i8mm.h
 %{_includedir}/nntrainer/kai_lhs_quant_pack_qai8dxp_f32.h
-%{_includedir}/nntrainer/kai_lhs_quant_pack_qsi8d32p_f32_neon.h
-%{_includedir}/nntrainer/kai_lhs_quant_pack_qsi8d32p_f32.h
 %{_includedir}/nntrainer/kai_rhs_pack_kxn_qsi4cxp_qs4cxs1s0.h
-%{_includedir}/nntrainer/kai_rhs_pack_nxk_qsi4c32pscalef16_qsu4c32s16s0.h
 %{_includedir}/nntrainer/kai_rhs_pack_nxk_qsi4cxp_qs4cxs1s0.h
 %{_includedir}/nntrainer/kai_rhs_pack_nxk_qsi4cxp_qs4cxs1s0_neon.h
 %{_includedir}/nntrainer/kai_rhs_pack_nxk_qsi8cxp_qsi8cx_neon.h
 %{_includedir}/nntrainer/kai_common.h
 %{_includedir}/nntrainer/kleidiai_interface.h
+%endif
 %if 0%{?enable_fp16}
 %{_includedir}/nntrainer/hgemm.h
 %{_includedir}/nntrainer/hgemm_common.h
 %{_includedir}/nntrainer/hgemm_kernel.h
 %{_includedir}/nntrainer/hgemm_util.h
-%{_includedir}/nntrainer/hgemm_noTrans.h
-%{_includedir}/nntrainer/hgemm_transA.h
-%{_includedir}/nntrainer/hgemm_transAB.h
-%{_includedir}/nntrainer/hgemm_transB.h
+%{_includedir}/nntrainer/hgemm_pack.h
+%{_includedir}/nntrainer/hgemm_padding.h
+%{_includedir}/nntrainer/hgemm_padding_a.h
+%{_includedir}/nntrainer/hgemm_padding_b.h
+%{_includedir}/nntrainer/mask_neon.h
+%{_includedir}/nntrainer/matrix_transpose_kernels_neon.h
+%if "%{?enable_dotprod}" != "false"
+%{_includedir}/nntrainer/kai_lhs_quant_pack_qai8dxp_f16_neon.h
+%{_includedir}/nntrainer/kai_matmul_clamp_f16_qai8dxp_qsi4cxp_interface.h
+%{_includedir}/nntrainer/kai_matmul_clamp_f16_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod.h
+%{_includedir}/nntrainer/kai_matmul_clamp_f16_qai8dxp1x8_qsi4cxp4x8_1x4_neon_dotprod.h
+%{_includedir}/nntrainer/kai_matmul_clamp_f16_qai8dxp4x4_qsi4cxp4x4_16x4_neon_dotprod.h
+%{_includedir}/nntrainer/kai_matmul_clamp_f16_qai8dxp4x8_qsi4cxp4x8_16x4_neon_i8mm.h
+%endif
 %endif
 %endif
 %ifarch %arm
