@@ -300,4 +300,64 @@ TEST(DropKV, TinyModelRejectsSkipPrefillAndResume_n) {
   EXPECT_THROW(model.setSessionTokenPosition(1), std::invalid_argument);
   EXPECT_THROW(model.save_kvcache("unused", 1), std::invalid_argument);
 }
+
+causallm::json tinyQwen3Config(unsigned int layers) {
+  return {{"model_type", "qwen3"},
+          {"architectures", {"Qwen3ForCausalLM"}},
+          {"bos_token_id", 0},
+          {"eos_token_id", {31}},
+          {"head_dim", 8},
+          {"hidden_size", 64},
+          {"intermediate_size", 64},
+          {"is_causal", true},
+          {"max_position_embeddings", 16},
+          {"num_attention_heads", 8},
+          {"num_hidden_layers", layers},
+          {"num_key_value_heads", 4},
+          {"rms_norm_eps", 1e-5},
+          {"rope_theta", 10000},
+          {"tie_word_embeddings", true},
+          {"vocab_size", 32}};
+}
+
+/** @brief Zero weights give finite, tied logits, so no early EOS stop. */
+void zeroTinyWeights(TinyQwen3 &model) {
+  model.forEachLayer(
+    [](ml::train::Layer &layer, nntrainer::RunLayerContext &ctx, void *) {
+      for (unsigned int i = 0; i < ctx.getNumWeights(); ++i) {
+        auto &w = ctx.getWeight(i);
+        if (w.getDataType() == Tdatatype::FP32)
+          w.setValue(causallm_test::isRmsNormLayerType(layer.getType()) ? 1.0f
+                                                                        : 0.0f);
+      }
+    });
+}
+
+TEST(DropKV, TinyModelLogsOnceForLayerZero_p) {
+  const auto files =
+    causallm_test::makeTinyCausalLMFiles("DropKV", "log", "FP32");
+  auto cfg = tinyQwen3Config(2);
+  auto generation = causallm_test::makeTinyGenerationConfig();
+  auto nntr = causallm_test::makeTinyNntrainerConfig(
+    files.tokenizer_path, causallm_test::makeTinyFp32DataType());
+  nntr["init_seq_len"] = 7;
+  nntr["max_seq_len"] = 16;
+  nntr["num_to_generate"] = 3;
+  nntr["dropkv"] = {
+    {"enabled", true}, {"keep_ratio", .5}, {"window", 2}, {"kernel", 1}};
+  TinyQwen3 model(cfg, generation, nntr);
+  model.initializeModel();
+  zeroTinyWeights(model);
+
+  testing::internal::CaptureStderr();
+  EXPECT_NO_THROW(model.runPrompt("hello tok4 hello tok4 hello tok4"));
+  const auto log = testing::internal::GetCapturedStderr();
+  ASSERT_TRUE(model.hasRun());
+  size_t lines = 0;
+  for (auto at = log.find("[DropKV layer="); at != std::string::npos;
+       at = log.find("[DropKV layer=", at + 1))
+    ++lines;
+  EXPECT_EQ(lines, 1u);
+  EXPECT_NE(log.find("[DropKV layer=0] prompt="), std::string::npos);
+}
 } // namespace

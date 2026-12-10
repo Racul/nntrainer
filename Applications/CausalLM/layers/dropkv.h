@@ -164,11 +164,13 @@ public:
         ids[h] = kvTop(s, keep);
       }
       cache.compact(ids, d, keep + max_new);
-      std::clog << "[DropKV layer=" << cache.layer
-                << "] prompt=" << cache.prompt << " retained=" << cache.live
-                << " window=" << w
-                << " gqa=post_score_mean pool=" << config.pooling
-                << " allocated_kv_bytes=" << cache.bytes() << std::endl;
+      // One line per prefill: every layer keeps the same number of rows.
+      if (cache.layer == 0)
+        std::clog << "[DropKV layer=" << cache.layer
+                  << "] prompt=" << cache.prompt << " retained=" << cache.live
+                  << " window=" << w
+                  << " gqa=post_score_mean pool=" << config.pooling
+                  << " allocated_kv_bytes=" << cache.bytes() << std::endl;
     }
     cache.next += step;
   }
