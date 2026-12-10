@@ -1517,8 +1517,6 @@ void MHACoreLayer::esk_route_decode(nntrainer::Tensor &query_step,
                                     unsigned int &cache_from,
                                     unsigned int &cache_to) {
   const causallm::ESKConfig &cfg = esk_.config();
-  if (!cfg.routes())
-    return;
   causallm::ESKRegistry &reg = causallm::eskRegistry();
   const unsigned int layer = esk_.layer();
   const size_t width_q = num_heads_Q * head_dim;
@@ -1536,19 +1534,14 @@ void MHACoreLayer::esk_route_decode(nntrainer::Tensor &query_step,
     apply_rotary_emb_tensor_v2(t, t, head_dim, cache_index, true);
     return buf.data();
   };
-  const float *routing = nullptr, *fid_in = nullptr, *fid_mid = nullptr;
-  if (cfg.mode == causallm::ESKMode::RocketKV) {
+  const float *routing = nullptr;
+  if (cfg.mode == causallm::ESKMode::RocketKV)
     routing = real_q;
-  } else if (layer < reg.layers.size()) {
+  else if (layer < reg.layers.size())
     routing = rotate(reg.layers[layer].route, esk_route_q_);
-    if (cfg.fidelity) {
-      fid_in = rotate(reg.layers[layer].in, esk_in_q_);
-      fid_mid = rotate(reg.layers[layer].mid, esk_mid_q_);
-    }
-  }
-  const unsigned int count = esk_.routeDecode(
-    real_q, routing, fid_in, fid_mid, b_cached_key.getData<uint16_t>(),
-    b_cached_value.getData<uint16_t>(), cache_from);
+  const unsigned int count =
+    esk_.routeDecode(routing, b_cached_key.getData<uint16_t>(),
+                     b_cached_value.getData<uint16_t>(), cache_from);
   if (!count)
     return;
   ml::train::TensorDim dim = cached_key_dim;

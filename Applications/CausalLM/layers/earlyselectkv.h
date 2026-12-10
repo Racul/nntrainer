@@ -22,12 +22,10 @@
 #define __CAUSALLM_EARLYSELECTKV_H__
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
-#include <iterator>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -68,10 +66,8 @@ namespace causallm {
 /* Configuration                                                            */
 /* ------------------------------------------------------------------------ */
 
-/** @brief What the layer does: page release only, RocketKV, or ES. */
-enum class ESKMode { Off, Keep, RocketKV, ES };
-/** @brief ES anchor. Self (tests only) proxies a layer from its own input. */
-enum class ESKAnchor { In, Mid, Mix, Self };
+/** @brief What the layer does: RocketKV, or RocketKV routed by ES proxies. */
+enum class ESKMode { Off, RocketKV, ES };
 /** @brief ES proxy projection. */
 enum class ESKProxy { Exact, LowRank };
 
@@ -85,17 +81,10 @@ struct ESKConfig {
   unsigned int window = 32;        /**< Stage-1 observation window */
   unsigned int kernel = 63;        /**< Stage-1 max-pool kernel */
   unsigned int skip_layers = 1;    /**< dense layers (RocketKV) */
-  ESKAnchor anchor = ESKAnchor::Mid;
-  unsigned int mid_until_layer = 20; /**< ES-Mix: target <= T uses Mid */
   ESKProxy proxy = ESKProxy::Exact;
   std::string lowrank_file; /**< model level, not serialized */
-  bool fidelity = false;
-  bool release_pages = true;
 
   bool enabled() const { return mode != ESKMode::Off; }
-  bool routes() const {
-    return mode == ESKMode::RocketKV || mode == ESKMode::ES;
-  }
 
   static unsigned int parseUnsigned(const std::string &text) {
     if (text.empty() ||
@@ -108,36 +97,14 @@ struct ESKConfig {
     return static_cast<unsigned int>(value);
   }
 
-  static bool parseBool(const std::string &text) {
-    if (text == "1" || text == "true")
-      return true;
-    if (text == "0" || text == "false")
-      return false;
-    throw std::invalid_argument("Invalid EarlySelectKV flag '" + text + "'");
-  }
-
   static const char *name(ESKMode m) {
     switch (m) {
-    case ESKMode::Keep:
-      return "keep";
     case ESKMode::RocketKV:
       return "rocketkv";
     case ESKMode::ES:
       return "es";
     default:
       return "off";
-    }
-  }
-  static const char *name(ESKAnchor a) {
-    switch (a) {
-    case ESKAnchor::In:
-      return "in";
-    case ESKAnchor::Mix:
-      return "mix";
-    case ESKAnchor::Self:
-      return "self";
-    default:
-      return "mid";
     }
   }
   static const char *name(ESKProxy p) {
@@ -147,9 +114,7 @@ struct ESKConfig {
   /** @brief Set one key from its JSON text (strings unquoted). */
   void set(const std::string &key, const std::string &value) {
     if (key == "mode") {
-      if (value == "keep")
-        mode = ESKMode::Keep;
-      else if (value == "rocketkv")
+      if (value == "rocketkv")
         mode = ESKMode::RocketKV;
       else if (value == "es")
         mode = ESKMode::ES;
@@ -163,19 +128,6 @@ struct ESKConfig {
       kernel = parseUnsigned(value);
     } else if (key == "skip_layers") {
       skip_layers = parseUnsigned(value);
-    } else if (key == "anchor") {
-      if (value == "in")
-        anchor = ESKAnchor::In;
-      else if (value == "mid")
-        anchor = ESKAnchor::Mid;
-      else if (value == "mix")
-        anchor = ESKAnchor::Mix;
-      else if (value == "self")
-        anchor = ESKAnchor::Self;
-      else
-        throw std::invalid_argument("Unknown EarlySelectKV anchor " + value);
-    } else if (key == "mid_until_layer") {
-      mid_until_layer = parseUnsigned(value);
     } else if (key == "proxy") {
       if (value == "exact")
         proxy = ESKProxy::Exact;
@@ -185,10 +137,6 @@ struct ESKConfig {
         throw std::invalid_argument("Unknown EarlySelectKV proxy " + value);
     } else if (key == "lowrank_file") {
       lowrank_file = value;
-    } else if (key == "fidelity") {
-      fidelity = parseBool(value);
-    } else if (key == "release_pages") {
-      release_pages = parseBool(value);
     } else {
       throw std::invalid_argument("Unknown EarlySelectKV key " + key);
     }
@@ -204,12 +152,9 @@ struct ESKConfig {
     if (kernel == 0 || kernel % 2 == 0 || kernel > 65535)
       throw std::invalid_argument(
         "EarlySelectKV kernel must be odd and at most 65535");
-    if (mode != ESKMode::ES &&
-        (anchor != ESKAnchor::Mid || proxy != ESKProxy::Exact || fidelity))
+    if (mode != ESKMode::ES && proxy != ESKProxy::Exact)
       throw std::invalid_argument(
-        "EarlySelectKV anchor, proxy and fidelity apply to mode es only");
-    if (proxy == ESKProxy::LowRank && anchor == ESKAnchor::Self)
-      throw std::invalid_argument("EarlySelectKV self anchor is exact only");
+        "EarlySelectKV proxy applies to mode es only");
   }
 
   /** @brief Layer property text: "key:value;..." (no '=' or spaces). */
@@ -217,10 +162,7 @@ struct ESKConfig {
     std::ostringstream text;
     text << "mode:" << name(mode) << ";token_budget:" << token_budget
          << ";window:" << window << ";kernel:" << kernel
-         << ";skip_layers:" << skip_layers << ";anchor:" << name(anchor)
-         << ";mid_until_layer:" << mid_until_layer << ";proxy:" << name(proxy)
-         << ";fidelity:" << (fidelity ? 1 : 0)
-         << ";release_pages:" << (release_pages ? 1 : 0);
+         << ";skip_layers:" << skip_layers << ";proxy:" << name(proxy);
     return text.str();
   }
 
@@ -236,12 +178,6 @@ struct ESKConfig {
     }
     config.validate();
     return config;
-  }
-
-  /** @brief Target layer `target` reads its proxy from the mid anchor. */
-  bool useMid(unsigned int target) const {
-    return anchor == ESKAnchor::Mid ||
-           (anchor == ESKAnchor::Mix && target <= mid_until_layer);
   }
 };
 
@@ -697,75 +633,6 @@ inline void eskProxyQuery(const float *anchor, const ESKProxyWeights &w,
 }
 
 /* ------------------------------------------------------------------------ */
-/* Fidelity (stage2_anchor_probe/metrics.py)                                */
-/* ------------------------------------------------------------------------ */
-
-/**
- * @brief Group-mean real-query attention probabilities over keys [0, n):
- * grouped_true_probs(). @return [Hkv][n]
- */
-inline std::vector<float> eskGroupProbs(const float *q, const uint16_t *cache,
-                                        unsigned int n, unsigned int heads_q,
-                                        unsigned int heads_kv,
-                                        unsigned int head_dim) {
-  const unsigned int group = heads_q / heads_kv;
-  const size_t width = static_cast<size_t>(heads_kv) * head_dim;
-  const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(head_dim));
-  std::vector<float> probs(static_cast<size_t>(heads_kv) * n, 0.0f);
-  std::vector<float> key(head_dim), logits(n);
-  for (unsigned int g = 0; g < heads_kv; ++g)
-    for (unsigned int h = 0; h < group; ++h) {
-      const float *qh = q + (g * group + h) * head_dim;
-      float max_v = -std::numeric_limits<float>::infinity();
-      for (unsigned int j = 0; j < n; ++j) {
-        eskHalfToFloat(cache + j * width + g * head_dim, key.data(), head_dim);
-        logits[j] = eskDot(qh, key.data(), head_dim) * inv_sqrt;
-        max_v = std::max(max_v, logits[j]);
-      }
-      double sum = 0.0;
-      for (unsigned int j = 0; j < n; ++j) {
-        logits[j] = std::exp(logits[j] - max_v);
-        sum += logits[j];
-      }
-      for (unsigned int j = 0; j < n; ++j)
-        probs[g * n + j] += static_cast<float>(logits[j] / sum) / group;
-    }
-  return probs;
-}
-
-/** @brief route_mass(): mean over KV heads of the selected probability. */
-inline double
-eskRouteMass(const std::vector<float> &probs, unsigned int n,
-             const std::vector<std::vector<unsigned int>> &selected) {
-  if (selected.empty())
-    return 0.0;
-  double total = 0.0;
-  for (size_t g = 0; g < selected.size(); ++g)
-    for (unsigned int t : selected[g])
-      total += probs[g * n + t];
-  return total / selected.size();
-}
-
-/** @brief Mean recall of `truth` by `candidate` over KV heads. */
-inline double
-eskOverlap(const std::vector<std::vector<unsigned int>> &candidate,
-           const std::vector<std::vector<unsigned int>> &truth) {
-  double total = 0.0;
-  for (size_t g = 0; g < truth.size(); ++g) {
-    if (truth[g].empty()) {
-      total += 1.0;
-      continue;
-    }
-    std::vector<unsigned int> inter;
-    std::set_intersection(candidate[g].begin(), candidate[g].end(),
-                          truth[g].begin(), truth[g].end(),
-                          std::back_inserter(inter));
-    total += static_cast<double>(inter.size()) / truth[g].size();
-  }
-  return truth.empty() ? 0.0 : total / truth.size();
-}
-
-/* ------------------------------------------------------------------------ */
 /* KV page release                                                          */
 /* ------------------------------------------------------------------------ */
 
@@ -820,19 +687,12 @@ struct ESKProxySlot {
 /** @brief Per-target-layer routing state shared by tap layers and MHA. */
 struct ESKLayerEntry {
   ESKProxyWeights weights;
-  ESKProxySlot route, in, mid; /**< route = the configured anchor */
-};
-
-/** @brief Fidelity sums of one target layer. */
-struct ESKFidelity {
-  unsigned long long steps = 0;
-  double mass_real = 0, mass_route = 0, mass_in = 0, mass_mid = 0;
-  double overlap_route = 0, overlap_in = 0, overlap_mid = 0;
+  ESKProxySlot route; /**< proxy from the previous block's mid anchor */
 };
 
 /**
  * @brief Model-wide EarlySelectKV state: the run configuration, the proxy
- * weights and slots of every layer, and timing / fidelity statistics. One
+ * weights and slots of every layer, and the step counts of the last run. One
  * process has one registry, so one model at a time may run with it.
  */
 struct ESKRegistry {
@@ -843,11 +703,8 @@ struct ESKRegistry {
   float eps = 1e-6f;
   std::vector<ESKLayerEntry> layers;
   std::vector<float> lowrank_data; /**< owns down/up of every layer */
-  // statistics (decode only)
-  double proxy_ms = 0, routing_ms = 0, gather_ms = 0, stage1_ms = 0;
-  double fidelity_ms = 0;
+  // decode step counts of the last run
   unsigned long long proxy_calls = 0, sparse_steps = 0, dense_steps = 0;
-  std::vector<ESKFidelity> fidelity;
 
   void reset(const ESKConfig &cfg, unsigned int num_layers,
              unsigned int hidden_, unsigned int heads_q_,
@@ -860,15 +717,12 @@ struct ESKRegistry {
     head_dim = head_dim_;
     eps = eps_;
     layers.assign(num_layers, ESKLayerEntry());
-    fidelity.assign(num_layers, ESKFidelity());
-    proxy_ms = routing_ms = gather_ms = stage1_ms = fidelity_ms = 0;
     proxy_calls = sparse_steps = dense_steps = 0;
   }
 
   void clear() {
     active = false;
     layers.clear();
-    fidelity.clear();
     lowrank_data.clear();
   }
 
@@ -925,40 +779,24 @@ struct ESKRegistry {
   }
 
   /**
-   * @brief Compute the proxies of target layer `target` from an anchor of
-   * kind `anchor_mid` (false: block input) at absolute `position`.
+   * @brief Compute the proxy of target layer `target` from the mid anchor (the
+   * post-attention residual of the previous block) at absolute `position`.
    */
-  void computeProxy(unsigned int target, bool anchor_mid, const float *anchor,
+  void computeProxy(unsigned int target, const float *anchor,
                     long long position) {
     if (target >= layers.size())
       return;
     ESKLayerEntry &e = layers[target];
     const bool lowrank = config.proxy == ESKProxy::LowRank;
-    const bool route = config.anchor == ESKAnchor::Self
-                         ? !anchor_mid
-                         : anchor_mid == config.useMid(target);
-    if (!route && !config.fidelity)
-      return;
     if (!e.weights.ready(lowrank))
       throw std::runtime_error("EarlySelectKV proxy weights are not bound");
-    const auto start = std::chrono::steady_clock::now();
     std::vector<float> scratch(std::max(hidden, e.weights.rank + 1u));
-    ESKProxySlot &slot = anchor_mid ? e.mid : e.in;
+    ESKProxySlot &slot = e.route;
     slot.q.resize(static_cast<size_t>(heads_q) * head_dim);
     eskProxyQuery(anchor, e.weights, lowrank, hidden, heads_q, head_dim, eps,
                   scratch.data(), slot.q.data());
     slot.position = position;
-    if (route)
-      e.route = slot;
-    const double ms = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - start)
-                        .count();
-    if (route) {
-      proxy_ms += ms;
-      ++proxy_calls;
-    } else {
-      fidelity_ms += ms;
-    }
+    ++proxy_calls;
   }
 };
 
@@ -1048,60 +886,45 @@ public:
     const size_t width = static_cast<size_t>(heads_kv) * head_dim;
     uint16_t *k = key.getData<uint16_t>();
     uint16_t *v = value.getData<uint16_t>();
-    if (config_.routes()) {
-      const auto start = std::chrono::steady_clock::now();
-      const unsigned int active = budgets_.kept;
-      const unsigned int w = std::min({config_.window, n, active});
-      if (n > active && w > 0) {
-        std::vector<float> keys(n * width);
-        eskHalfToFloat(k, keys.data(), keys.size());
-        const float *q = rotated_q.getData<float>() +
-                         static_cast<size_t>(n - w) * heads_q * head_dim;
-        const auto scores =
-          eskStage1Scores(q, keys.data(), n, w, heads_q, heads_kv, head_dim);
-        keep_ = eskStage1Keep(scores, heads_kv, n, w, config_.kernel, active);
-        // compact per KV head; keep[r] >= r, so a forward copy is in place
-        for (unsigned int r = 0; r < active; ++r)
-          for (unsigned int g = 0; g < heads_kv; ++g) {
-            const size_t src = keep_[g][r] * width + g * head_dim;
-            const size_t dst = r * width + g * head_dim;
-            if (src != dst) {
-              std::memcpy(k + dst, k + src, head_dim * sizeof(uint16_t));
-              std::memcpy(v + dst, v + src, head_dim * sizeof(uint16_t));
-            }
+    const unsigned int active = budgets_.kept;
+    const unsigned int w = std::min({config_.window, n, active});
+    if (n > active && w > 0) {
+      std::vector<float> keys(n * width);
+      eskHalfToFloat(k, keys.data(), keys.size());
+      const float *q = rotated_q.getData<float>() +
+                       static_cast<size_t>(n - w) * heads_q * head_dim;
+      const auto scores =
+        eskStage1Scores(q, keys.data(), n, w, heads_q, heads_kv, head_dim);
+      keep_ = eskStage1Keep(scores, heads_kv, n, w, config_.kernel, active);
+      // compact per KV head; keep[r] >= r, so a forward copy is in place
+      for (unsigned int r = 0; r < active; ++r)
+        for (unsigned int g = 0; g < heads_kv; ++g) {
+          const size_t src = keep_[g][r] * width + g * head_dim;
+          const size_t dst = r * width + g * head_dim;
+          if (src != dst) {
+            std::memcpy(k + dst, k + src, head_dim * sizeof(uint16_t));
+            std::memcpy(v + dst, v + src, head_dim * sizeof(uint16_t));
           }
-        removed_ = n - active;
-      }
-      rows_ = n - static_cast<unsigned int>(removed_);
-      summary_.reset(heads_kv, head_dim, budgets_.page, rows_ + max_new_ + 1);
-      summary_.build(k, rows_);
-      eskRegistry().stage1_ms += std::chrono::duration<double, std::milli>(
-                                   std::chrono::steady_clock::now() - start)
-                                   .count();
-    } else {
-      rows_ = n;
+        }
+      removed_ = n - active;
     }
-    if (config_.release_pages) {
-      eskReleaseRows(key, rows_);
-      eskReleaseRows(value, rows_);
-    }
+    rows_ = n - static_cast<unsigned int>(removed_);
+    summary_.reset(heads_kv, head_dim, budgets_.page, rows_ + max_new_ + 1);
+    summary_.build(k, rows_);
+    eskReleaseRows(key, rows_);
+    eskReleaseRows(value, rows_);
   }
 
   /**
    * @brief Decode routing of one step whose K/V are already in the cache at
    * physical row `row` (= rows before this token). Updates the summary and,
    * when the layer routes, gathers the selected rows into scratch K/V.
-   * @param real_q this step's query after RoPE [Hq * D]
    * @param routing_q the rotated routing query (real or proxy), nullptr: dense
-   * @param fid_in, fid_mid rotated in/mid proxies for the fidelity log (ES
-   *        with fidelity on), nullptr otherwise
    * @return the gathered row count, or 0 for dense attention
    */
-  unsigned int routeDecode(const float *real_q, const float *routing_q,
-                           const float *fid_in, const float *fid_mid,
-                           const uint16_t *key, const uint16_t *value,
-                           unsigned int row) {
-    if (!enabled() || !config_.routes())
+  unsigned int routeDecode(const float *routing_q, const uint16_t *key,
+                           const uint16_t *value, unsigned int row) {
+    if (!enabled())
       return 0;
     const size_t width = static_cast<size_t>(heads_kv_) * head_dim_;
     summary_.update(row, key + row * width);
@@ -1113,9 +936,7 @@ public:
       selection_.clear();
       return 0;
     }
-    const auto start = std::chrono::steady_clock::now();
     selectInto(routing_q, key_len, selection_);
-    const auto routed = std::chrono::steady_clock::now();
     const unsigned int count = budgets_.topk;
     scratch_k_.resize(static_cast<size_t>(count) * width);
     scratch_v_.resize(static_cast<size_t>(count) * width);
@@ -1128,46 +949,8 @@ public:
         std::memcpy(scratch_v_.data() + dst, value + src,
                     head_dim_ * sizeof(uint16_t));
       }
-    const auto gathered = std::chrono::steady_clock::now();
-    reg.routing_ms +=
-      std::chrono::duration<double, std::milli>(routed - start).count();
-    reg.gather_ms +=
-      std::chrono::duration<double, std::milli>(gathered - routed).count();
     ++reg.sparse_steps;
-    if (config_.fidelity && layer_ < reg.fidelity.size())
-      recordFidelity(real_q, fid_in, fid_mid, key, key_len);
     return count;
-  }
-
-  /** @brief Accumulate mass / overlap of the route, in and mid selections
-   * against the real query's dense attention and HSA selection. */
-  void recordFidelity(const float *real_q, const float *fid_in,
-                      const float *fid_mid, const uint16_t *key,
-                      unsigned int key_len) {
-    const auto start = std::chrono::steady_clock::now();
-    ESKRegistry &reg = eskRegistry();
-    ESKFidelity &f = reg.fidelity[layer_];
-    const auto probs =
-      eskGroupProbs(real_q, key, key_len, heads_q_, heads_kv_, head_dim_);
-    std::vector<std::vector<unsigned int>> real_sel, in_sel, mid_sel;
-    selectInto(real_q, key_len, real_sel);
-    f.mass_real += eskRouteMass(probs, key_len, real_sel);
-    f.mass_route += eskRouteMass(probs, key_len, selection_);
-    f.overlap_route += eskOverlap(selection_, real_sel);
-    if (fid_in) {
-      selectInto(fid_in, key_len, in_sel);
-      f.mass_in += eskRouteMass(probs, key_len, in_sel);
-      f.overlap_in += eskOverlap(in_sel, real_sel);
-    }
-    if (fid_mid) {
-      selectInto(fid_mid, key_len, mid_sel);
-      f.mass_mid += eskRouteMass(probs, key_len, mid_sel);
-      f.overlap_mid += eskOverlap(mid_sel, real_sel);
-    }
-    ++f.steps;
-    reg.fidelity_ms += std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - start)
-                         .count();
   }
 
   /** @brief HSA token top-k of every KV head for a rotated query. */
@@ -1217,10 +1000,9 @@ private:
 /* ------------------------------------------------------------------------ */
 
 /**
- * @brief Identity layer placed on a decoder block's input ("in") or on its
- * post-attention residual ("mid"). During decode it hands the anchor to the
- * registry, which builds the proxy query of the target layer (layer + 1, or
- * the layer itself for the test-only self anchor).
+ * @brief Identity layer placed on a decoder block's post-attention residual
+ * (the "mid" anchor). During decode it hands the anchor to the registry,
+ * which builds the proxy query of the next layer.
  */
 class ESK_EXPORT ESKTapLayer final : public nntrainer::Layer {
 public:
@@ -1251,12 +1033,7 @@ public:
     ESKRegistry &reg = eskRegistry();
     if (!reg.active || reg.config.mode != ESKMode::ES || rows != 1)
       return;
-    const bool mid = anchor_mid_;
-    const unsigned int target =
-      reg.config.anchor == ESKAnchor::Self ? layer_ : layer_ + 1;
-    if (reg.config.anchor == ESKAnchor::Self && mid)
-      return;
-    reg.computeProxy(target, mid, in.getData<float>(), from);
+    reg.computeProxy(layer_ + 1, in.getData<float>(), from);
   }
 
   void calcDerivative(nntrainer::RunLayerContext &) override {
@@ -1277,11 +1054,7 @@ public:
         throw std::invalid_argument("esk_tap: malformed property " + value);
       if (key == "esk_layer")
         layer_ = ESKConfig::parseUnsigned(text);
-      else if (key == "esk_anchor") {
-        if (text != "in" && text != "mid")
-          throw std::invalid_argument("esk_tap: anchor must be in or mid");
-        anchor_mid_ = text == "mid";
-      } else
+      else
         throw std::invalid_argument("esk_tap: unknown property " + key);
     }
   }
@@ -1290,7 +1063,6 @@ public:
 
 private:
   unsigned int layer_ = 0;
-  bool anchor_mid_ = false;
 };
 
 } // namespace causallm

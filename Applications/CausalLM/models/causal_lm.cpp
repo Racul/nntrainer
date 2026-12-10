@@ -28,8 +28,6 @@
 #include <engine.h>
 #include <filesystem>
 #include <fstream>
-#include <functional>
-#include <iomanip>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -1401,42 +1399,41 @@ void CausalLM::setupEarlySelectKV(unsigned int init_len) {
 
   std::vector<bool> seen(static_cast<size_t>(NUM_LAYERS), false);
   const bool es = config.mode == causallm::ESKMode::ES;
-  std::function<void(ml::train::Layer &, nntrainer::RunLayerContext &, void *)>
-    configure = [&](ml::train::Layer &layer, nntrainer::RunLayerContext &ctx,
-                    void *) {
-      const std::string &name = layer.getName();
-      int index = -1;
-      if (layer.getType() == causallm::MHACoreLayer::type &&
-          (index = layer_index(name, "_attention")) >= 0) {
-        if (seen[index])
-          throw std::invalid_argument("Duplicate EarlySelectKV layer " + name);
-        layer.setProperty({"earlyselectkv=" + esk_config_,
-                           "earlyselectkv_run=" + std::to_string(index) + "," +
-                             std::to_string(init_len) + "," +
-                             std::to_string(max_new)});
-        seen[index] = true;
-        return;
-      }
-      if (!es)
-        return;
-      auto weight = [&](const char *what) -> const float * {
-        nntrainer::Tensor &w = ctx.getWeight(0);
-        if (w.getDataType() != ml::train::TensorDim::DataType::FP32)
-          throw std::invalid_argument(std::string("EarlySelectKV needs an "
-                                                  "FP32 ") +
-                                      what + " in " + name);
-        return w.getData<float>();
-      };
-      if ((index = layer_index(name, "_attention_norm")) >= 0)
-        reg.layers[index].weights.attn_norm = weight("attention norm");
-      else if ((index = layer_index(name, "_wq")) >= 0) {
-        if (ctx.getWeight(0).getDim().getDataLen() !=
-            static_cast<size_t>(DIM) * NUM_HEADS * HEAD_DIM)
-          throw std::invalid_argument("EarlySelectKV: unexpected " + name);
-        reg.layers[index].weights.wq = weight("W_q");
-      } else if ((index = layer_index(name, "_q_norm")) >= 0)
-        reg.layers[index].weights.q_norm = weight("q_norm");
+  auto configure = [&](ml::train::Layer &layer, nntrainer::RunLayerContext &ctx,
+                       void *) {
+    const std::string &name = layer.getName();
+    int index = -1;
+    if (layer.getType() == causallm::MHACoreLayer::type &&
+        (index = layer_index(name, "_attention")) >= 0) {
+      if (seen[index])
+        throw std::invalid_argument("Duplicate EarlySelectKV layer " + name);
+      layer.setProperty({"earlyselectkv=" + esk_config_,
+                         "earlyselectkv_run=" + std::to_string(index) + "," +
+                           std::to_string(init_len) + "," +
+                           std::to_string(max_new)});
+      seen[index] = true;
+      return;
+    }
+    if (!es)
+      return;
+    auto weight = [&](const char *what) -> const float * {
+      nntrainer::Tensor &w = ctx.getWeight(0);
+      if (w.getDataType() != ml::train::TensorDim::DataType::FP32)
+        throw std::invalid_argument(std::string("EarlySelectKV needs an "
+                                                "FP32 ") +
+                                    what + " in " + name);
+      return w.getData<float>();
     };
+    if ((index = layer_index(name, "_attention_norm")) >= 0)
+      reg.layers[index].weights.attn_norm = weight("attention norm");
+    else if ((index = layer_index(name, "_wq")) >= 0) {
+      if (ctx.getWeight(0).getDim().getDataLen() !=
+          static_cast<size_t>(DIM) * NUM_HEADS * HEAD_DIM)
+        throw std::invalid_argument("EarlySelectKV: unexpected " + name);
+      reg.layers[index].weights.wq = weight("W_q");
+    } else if ((index = layer_index(name, "_q_norm")) >= 0)
+      reg.layers[index].weights.q_norm = weight("q_norm");
+  };
   model->forEachLayer(configure, nullptr);
   if (std::count(seen.begin(), seen.end(), true) != NUM_LAYERS)
     throw std::invalid_argument(
@@ -1453,11 +1450,10 @@ void CausalLM::setupEarlySelectKV(unsigned int init_len) {
 
   // Like an on-demand cache, hold no KV pages before the prefill: each layer
   // faults in its prompt rows and releases what Stage 1 removes.
-  if (config.release_pages)
-    for (int i = 0; i < NUM_LAYERS; ++i) {
-      causallm::eskReleaseRows(kv_cache.getKeyCache(i), 0);
-      causallm::eskReleaseRows(kv_cache.getValueCache(i), 0);
-    }
+  for (int i = 0; i < NUM_LAYERS; ++i) {
+    causallm::eskReleaseRows(kv_cache.getKeyCache(i), 0);
+    causallm::eskReleaseRows(kv_cache.getValueCache(i), 0);
+  }
 
   const causallm::ESKBudgets b =
     causallm::eskBudgets(init_len, max_new, config.token_budget,
@@ -1465,49 +1461,11 @@ void CausalLM::setupEarlySelectKV(unsigned int init_len) {
   std::ostringstream line;
   line << "[EarlySelectKV] mode=" << causallm::ESKConfig::name(config.mode);
   if (es)
-    line << " anchor=" << causallm::ESKConfig::name(config.anchor)
-         << " proxy=" << causallm::ESKConfig::name(config.proxy);
-  if (config.anchor == causallm::ESKAnchor::Mix)
-    line << " mid_until_layer=" << config.mid_until_layer;
-  if (config.routes())
-    line << " budget=" << config.token_budget << " prompt=" << init_len
-         << " kept=" << b.kept << " topk=" << b.topk << " page=" << b.page
-         << " r=" << b.channels << " skip_layers=" << config.skip_layers;
-  else
-    line << " prompt=" << init_len;
-  if (config.fidelity)
-    line << " fidelity=1";
+    line << " proxy=" << causallm::ESKConfig::name(config.proxy);
+  line << " budget=" << config.token_budget << " prompt=" << init_len
+       << " kept=" << b.kept << " topk=" << b.topk << " page=" << b.page
+       << " r=" << b.channels << " skip_layers=" << config.skip_layers;
   std::clog << line.str() << std::endl;
-}
-
-void CausalLM::reportEarlySelectKV() {
-  causallm::ESKRegistry &reg = causallm::eskRegistry();
-  std::ostringstream line;
-  line << std::fixed << std::setprecision(3)
-       << "[EarlySelectKV] stats sparse_steps=" << reg.sparse_steps
-       << " dense_steps=" << reg.dense_steps << " routing_ms=" << reg.routing_ms
-       << " gather_ms=" << reg.gather_ms << " proxy_ms=" << reg.proxy_ms
-       << " proxy_calls=" << reg.proxy_calls << " stage1_ms=" << reg.stage1_ms
-       << " fidelity_ms=" << reg.fidelity_ms;
-  std::clog << line.str() << std::endl;
-  if (reg.config.fidelity)
-    for (size_t l = 0; l < reg.fidelity.size(); ++l) {
-      const causallm::ESKFidelity &f = reg.fidelity[l];
-      if (!f.steps)
-        continue;
-      const double n = static_cast<double>(f.steps);
-      std::ostringstream fid;
-      fid << std::fixed << std::setprecision(6)
-          << "[EarlySelectKV] fidelity layer=" << l << " steps=" << f.steps
-          << " mass_real=" << f.mass_real / n
-          << " mass_route=" << f.mass_route / n << " mass_in=" << f.mass_in / n
-          << " mass_mid=" << f.mass_mid / n
-          << " overlap_route=" << f.overlap_route / n
-          << " overlap_in=" << f.overlap_in / n
-          << " overlap_mid=" << f.overlap_mid / n;
-      std::clog << fid.str() << std::endl;
-    }
-  reg.active = false;
 }
 
 void CausalLM::run(const WSTR prompt, bool do_sample, const WSTR system_prompt,
@@ -2360,8 +2318,6 @@ void CausalLM::run(const WSTR prompt, bool do_sample, const WSTR system_prompt,
   nntrainer::opencl::clMemAcctDump("after-decode");
   nntrainer::opencl::clLaunchStatDump("after-decode");
 #endif
-  if (!esk_config_.empty())
-    reportEarlySelectKV();
   const size_t maxrss_kb = getPeakMemoryKb();
   const size_t honest_kb = FootprintSampler::get().finish();
   const size_t peak_memory = resolvePeakMemoryKb(honest_kb, maxrss_kb);

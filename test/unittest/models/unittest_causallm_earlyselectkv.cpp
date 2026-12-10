@@ -28,7 +28,6 @@
 
 namespace {
 
-using causallm::ESKAnchor;
 using causallm::ESKBudgets;
 using causallm::ESKConfig;
 using causallm::ESKMode;
@@ -56,9 +55,6 @@ static const std::vector<float> kHsaP1Q = {-0.901205897f, 0.565594852f, -0.48822
 static const std::vector<float> kHsaP1K = {-0.870605469f, 1.30761719f, -0.478515625f, 0.174072266f, -0.221923828f, -0.427734375f, 1.0390625f, -1.51660156f, -0.291259766f, 0.7265625f, 1.38769531f, -0.62109375f, 1.078125f, -0.196655273f, 1.18457031f, 0.804199219f, -0.334960938f, -0.0659179688f, -0.124450684f, -0.853027344f, 1.2265625f, -2.015625f, 0.195556641f, -1.59179688f, -0.56640625f, 0.400634766f, -0.701660156f, 0.134033203f, 1.94335938f, 1.08203125f, -1.54199219f, 0.694335938f, 0.291503906f, -0.993652344f, 1.109375f, -0.12298584f, -0.691894531f, 1.25292969f, -0.384277344f, -0.865722656f, -1.1796875f, -1.04882812f, -1.00683594f, -0.486572266f, 0.108764648f, -1.09765625f, 1.90527344f, 0.317382812f, -0.986328125f, 0.920898438f, -0.256835938f, -0.357666016f, -2.02539062f, 1.95800781f, -1.57226562f, -1.45703125f, -1.06738281f, 1.47753906f, -0.161499023f, 1.08886719f, -0.657714844f, 1.58789062f, -0.702636719f, 0.774414062f, 1.19433594f, -0.463378906f, 1.17675781f, 1.4375f, -1.06542969f, -1.76660156f, 0.083984375f, -0.797851562f, 0.862792969f, 0.229614258f, -0.909667969f, -0.338623047f, 1.47949219f, -1.03222656f, 1.13085938f, 0.385253906f, 0.731933594f, 0.900878906f, 0.18347168f, -1.04980469f, -1.36621094f, -1.12890625f, 0.520019531f, 0.094543457f, -0.0270233154f, -0.0567321777f, 0.047454834f, 0.771484375f, -0.997558594f, -0.789550781f, 0.420166016f, -1.61132812f, 1.49804688f, -0.560058594f, -0.247314453f, -0.344726562f, 0.562988281f, 0.242553711f, 0.591308594f, 0.520019531f, -0.339355469f, -1.23828125f, 1.34277344f, -1.86523438f, -0.659667969f, 0.760742188f, 0.516601562f, 2.72851562f, -0.603027344f, -0.970703125f, -0.207397461f, 0.046875f, -2.29492188f, 0.779785156f, 0.348144531f, 0.276123047f, 0.643554688f, -0.159423828f, -0.239379883f, -0.677734375f, 0.867675781f, 0.942871094f, -1.03515625f, 0.666992188f, 0.370117188f, -0.334228516f, 0.6484375f, -1.71875f, 1.35253906f, 0.0583190918f, -0.916503906f, 0.449462891f, -1.01367188f, -0.580078125f, -0.691894531f, 0.0961303711f, -0.920410156f, -0.977050781f, 0.570800781f, 0.548339844f, 1.20410156f, 0.172363281f, 0.109741211f, -1.12695312f, -2.9921875f, 0.58203125f, -0.822265625f, 1.71289062f, 0.490234375f, 1.67089844f, 1.32910156f, 0.720703125f, -0.252197266f, -0.419677734f, -1.06933594f, 1.54492188f, -0.356201172f, -0.844238281f, -0.664550781f, -0.470703125f, -1.89453125f, 0.812988281f, -0.59375f, -1.08105469f, -2.32617188f, -1.15234375f, 0.0102615356f, 1.70703125f, 0.16027832f, -0.940429688f, -1.86425781f, 1.4140625f};
 static const std::vector<float> kHsaP1Scores = {0.130372986f, 0.100184679f, 0.0807258487f, 0.237161562f, 0.0731887221f, 0.258296788f, 0.199402869f, 0.527613759f, 0.0997106358f, 0.112991557f, 0.180350646f, 0.117660403f, 0.130066842f, 0.125979185f, 0.137142926f, 0.201124653f, 0.242651954f, 0.126941249f, 0.20359996f, 0.378945321f, 0.157681808f, 0.178205758f};
 static const std::vector<int> kHsaP1Idx = {3, 5, 6, 7, 4, 5, 7, 8};
-static const std::vector<float> kFidQ = {-0.181283772f, -0.324065417f, 0.761567831f, -0.942432046f, -0.643227637f, 1.2079066f, -1.28552401f, -0.609885395f, 0.6994946f, 0.995401561f, 0.251498848f, 0.75392139f, -0.181161121f, 0.201686859f, -0.619385064f, -0.976113498f, 0.475482941f, -0.354371637f, 0.375948459f, 1.12384367f, -0.0368814059f, 1.00724053f, -0.169562399f, 2.08585024f, 0.667349219f, -0.41907528f, -0.414360464f, -1.12065244f, 2.08506489f, -1.27882016f, -2.10595727f, -0.203258514f};
-static const std::vector<float> kFidK = {-0.742675781f, -0.342773438f, -0.19128418f, -0.646972656f, 0.00759124756f, -2.18359375f, -1.24316406f, 0.486328125f, 0.542480469f, -2.07421875f, -0.0359191895f, 0.8046875f, 0.624511719f, -0.489257812f, 0.373535156f, -0.182861328f, 0.657226562f, -0.499755859f, 2.88671875f, -0.0573730469f, 0.0204772949f, -1.31152344f, -0.260498047f, 0.328369141f, 1.44238281f, -0.363037109f, 0.395751953f, 0.934082031f, -0.429199219f, 0.150756836f, 1.08691406f, -0.536621094f, -0.00174331665f, 0.350341797f, -0.682128906f, 0.115966797f, 1.95605469f, -0.868164062f, -2.18554688f, -0.809570312f, -0.526367188f, -0.941894531f, -1.85253906f, 0.982421875f, 1.43261719f, 0.804199219f, 0.0580444336f, -0.848632812f, 0.980957031f, 1.45410156f, 0.635742188f, 1.6484375f, -3.01757812f, -0.385253906f, 0.16394043f, 0.16796875f, 1.03125f, -1.10253906f, 0.142333984f, -0.225463867f, 0.0435180664f, 0.482421875f, -0.12097168f, 1.27832031f, 0.514648438f, -1.33398438f, -0.808105469f, -0.723632812f, 1.27929688f, -1.50585938f, -0.0452575684f, -0.443603516f, -0.420166016f, -1.31347656f, 1.22753906f, 1.93945312f, -1.06640625f, 0.0419006348f, 0.761230469f, 0.83203125f, 1.37109375f, -0.402587891f, 1.90917969f, 0.199707031f, 1.23242188f, -1.01171875f, 1.10546875f, -1.00976562f, 0.811523438f, 0.685546875f, 0.0531616211f, -0.702636719f, 0.521972656f, 0.787109375f, -0.76171875f, -1.97851562f, -1.52734375f, 2.51171875f, 0.886230469f, 0.327392578f, 1.5234375f, 1.41503906f, 0.507324219f, 0.6796875f, -0.623535156f, 0.826171875f, -0.877441406f, -0.135009766f, -0.438476562f, 1.81542969f, 0.316162109f, -0.58203125f, -1.38671875f, 0.634765625f, 0.322021484f, -0.223632812f, -1.41699219f, -0.0754394531f, -0.0564880371f, 0.24230957f, -0.0702514648f, -1.43652344f, -0.787597656f, -0.0643310547f, 0.440429688f, 1.83007812f, -2.07226562f, -0.899414062f, 0.408935547f, 0.133422852f, 0.479492188f, -1.30859375f, -0.591308594f, -0.576660156f, 0.404541016f, -0.564453125f, -0.364990234f, -0.439941406f, -0.279296875f, 0.849121094f, -0.696777344f, 0.204711914f, -0.915039062f, 0.802246094f};
-static const std::vector<float> kFidProbs = {0.0781121403f, 0.0647980869f, 0.135695845f, 0.112360939f, 0.156359479f, 0.0781363398f, 0.216180637f, 0.101642892f, 0.0567136444f, 0.189033046f, 0.0998496413f, 0.134867802f, 0.0848585367f, 0.0406331979f, 0.0409322083f, 0.219018281f, 0.0585773587f, 0.132229969f};
 // clang-format on
 
 constexpr unsigned int kHQ = 4, kHKV = 2, kD = 8;
@@ -101,24 +97,21 @@ TEST(ESKAlgo, ConfigParseValidateRoundTrip) {
   ESKConfig c;
   c.set("mode", "es");
   c.set("token_budget", "512");
-  c.set("anchor", "mix");
-  c.set("mid_until_layer", "18");
+  c.set("window", "16");
+  c.set("kernel", "31");
+  c.set("skip_layers", "2");
   c.set("proxy", "lowrank");
-  c.set("fidelity", "true");
   c.validate();
   const ESKConfig back = ESKConfig::parse(c.serialize());
   EXPECT_EQ(back.mode, ESKMode::ES);
   EXPECT_EQ(back.token_budget, 512u);
-  EXPECT_EQ(back.anchor, ESKAnchor::Mix);
-  EXPECT_EQ(back.mid_until_layer, 18u);
+  EXPECT_EQ(back.window, 16u);
+  EXPECT_EQ(back.kernel, 31u);
+  EXPECT_EQ(back.skip_layers, 2u);
   EXPECT_EQ(back.proxy, ESKProxy::LowRank);
-  EXPECT_TRUE(back.fidelity);
   EXPECT_EQ(back.serialize(), c.serialize());
   EXPECT_EQ(c.serialize().find('='), std::string::npos);
   EXPECT_EQ(c.serialize().find(' '), std::string::npos);
-  // ES-Mix: targets <= T read the mid anchor
-  EXPECT_TRUE(back.useMid(18));
-  EXPECT_FALSE(back.useMid(19));
 
   ESKConfig bad;
   EXPECT_THROW(bad.validate(), std::invalid_argument); // no mode
@@ -129,12 +122,21 @@ TEST(ESKAlgo, ConfigParseValidateRoundTrip) {
   bad.set("kernel", "62");
   EXPECT_THROW(bad.validate(), std::invalid_argument); // even kernel
   bad.set("kernel", "63");
-  bad.set("anchor", "in");
-  EXPECT_THROW(bad.validate(), std::invalid_argument); // anchor without es
-  bad.set("mode", "es");
-  bad.set("anchor", "self");
   bad.set("proxy", "lowrank");
-  EXPECT_THROW(bad.validate(), std::invalid_argument);
+  EXPECT_THROW(bad.validate(), std::invalid_argument); // proxy without es
+}
+
+TEST(ESKAlgo, RejectsRemovedSettings_n) {
+  for (const auto &item : std::vector<std::pair<std::string, std::string>>{
+         {"mode", "keep"},
+         {"anchor", "mid"},
+         {"mid_until_layer", "20"},
+         {"fidelity", "false"},
+         {"release_pages", "true"}}) {
+    ESKConfig c;
+    EXPECT_THROW(c.set(item.first, item.second), std::invalid_argument)
+      << item.first;
+  }
 }
 
 TEST(ESKAlgo, RejectsHugeKernel_n) {
@@ -317,20 +319,6 @@ TEST(ESKAlgo, TopKBreaksTiesBySmallerIndex) {
             (std::vector<unsigned int>{1, 2}));
 }
 
-TEST(ESKAlgo, FidelityMatchesOfficialMetrics) {
-  constexpr unsigned int n = 9;
-  const auto cache = toHalf(headMajorToRows(kFidK, kHKV, n, kD));
-  const auto probs =
-    causallm::eskGroupProbs(kFidQ.data(), cache.data(), n, kHQ, kHKV, kD);
-  ASSERT_EQ(probs.size(), kFidProbs.size());
-  for (size_t i = 0; i < probs.size(); ++i)
-    expectNear(probs[i], kFidProbs[i], 1e-5f, "prob " + std::to_string(i));
-  const std::vector<std::vector<unsigned int>> sel = {{0, 3, 5}, {1, 2, 8}};
-  EXPECT_NEAR(causallm::eskRouteMass(probs, n, sel), 0.317778409, 1e-6);
-  const std::vector<std::vector<unsigned int>> truth = {{0, 3, 4}, {1, 2, 8}};
-  EXPECT_NEAR(causallm::eskOverlap(sel, truth), (2.0 / 3 + 1.0) / 2, 1e-12);
-}
-
 TEST(ESKAlgo, ProxyQueryMatchesReference) {
   constexpr unsigned int H = 16, heads = 2, dim = 4, width = heads * dim;
   const auto x = randomValues(H, 1, 2.0f);
@@ -445,7 +433,6 @@ TEST(ESKAlgo, StateCompactsAndGathers) {
   cfg.set("window", "4");
   cfg.set("kernel", "3");
   cfg.set("skip_layers", "0");
-  cfg.set("release_pages", "false");
   causallm::ESKState state;
   ASSERT_TRUE(state.consumeProperty("earlyselectkv", cfg.serialize()));
   ASSERT_TRUE(state.consumeProperty("earlyselectkv_run", "0,40,7"));
@@ -502,8 +489,7 @@ TEST(ESKAlgo, StateCompactsAndGathers) {
   std::copy(newk.begin(), newk.end(), kw + row * width);
   std::copy(newv.begin(), newv.end(), vw + row * width);
   const auto rq = randomValues(heads_q * D, 12);
-  const unsigned int count =
-    state.routeDecode(rq.data(), rq.data(), nullptr, nullptr, kw, vw, row);
+  const unsigned int count = state.routeDecode(rq.data(), kw, vw, row);
   ASSERT_EQ(count, b.topk);
   std::vector<std::vector<unsigned int>> want;
   state.selectInto(rq.data(), row + 1, want);
@@ -641,9 +627,11 @@ runTinyQwen3(const std::string &test_name, const causallm::json &extra_nntr,
 
 /** @brief RocketKV settings that route the tiny run: kept 7, top-3, page 2. */
 causallm::json tinyRocket(causallm::json extra = causallm::json::object()) {
-  causallm::json s = {{"mode", "rocketkv"}, {"token_budget", 6},
-                      {"window", 4},        {"kernel", 3},
-                      {"skip_layers", 1},   {"release_pages", true}};
+  causallm::json s = {{"mode", "rocketkv"},
+                      {"token_budget", 6},
+                      {"window", 4},
+                      {"kernel", 3},
+                      {"skip_layers", 1}};
   for (const auto &item : extra.items())
     s[item.key()] = item.value();
   return s;
@@ -652,27 +640,20 @@ causallm::json tinyRocket(causallm::json extra = causallm::json::object()) {
 } // namespace
 
 /**
- * @brief Page release only, and a budget that covers the run, generate what
- * the unchanged path does.
+ * @brief A budget that covers the run generates what the unchanged path does.
  */
-TEST(ESKModelTest, KeepAndCoveringBudgetMatchBaseline) {
+TEST(ESKModelTest, CoveringBudgetMatchesBaseline) {
   std::string log;
   const auto base = runTinyQwen3("Base", causallm::json::object(), &log);
   EXPECT_FALSE(base.empty());
   EXPECT_EQ(log.find("[EarlySelectKV]"), std::string::npos);
-
-  const auto keep =
-    runTinyQwen3("Keep", {{"earlyselectkv", {{"mode", "keep"}}}}, &log);
-  EXPECT_EQ(keep, base);
-  EXPECT_NE(log.find("[EarlySelectKV] mode=keep prompt=14"), std::string::npos)
-    << log;
 
   // B = 64: nothing removed (kept = 14) and top-32 covers every key
   const auto covered = runTinyQwen3(
     "Covered", {{"earlyselectkv", tinyRocket({{"token_budget", 64}})}}, &log);
   EXPECT_EQ(covered, base);
   EXPECT_EQ(logValue(log, "[EarlySelectKV] mode=rocketkv", "kept"), "14");
-  EXPECT_EQ(logValue(log, "[EarlySelectKV] stats", "sparse_steps"), "0");
+  EXPECT_EQ(causallm::eskRegistry().sparse_steps, 0u);
 }
 
 /**
@@ -696,10 +677,9 @@ TEST(ESKModelTest, RocketKVRoutesOnBothArms) {
   EXPECT_EQ(logValue(log_flash, head, "kept"), "7") << log_flash;
   EXPECT_EQ(logValue(log_flash, head, "topk"), "3");
   EXPECT_EQ(logValue(log_flash, head, "page"), "2");
-  // 6 decode steps x layers 1, 2 (layer 0 dense)
-  EXPECT_EQ(logValue(log_flash, "[EarlySelectKV] stats", "sparse_steps"), "12")
-    << log_flash;
-  EXPECT_EQ(logValue(log_flash, "[EarlySelectKV] stats", "dense_steps"), "6");
+  // 6 decode steps x layers 1, 2 (layer 0 dense), counted by the row run
+  EXPECT_EQ(causallm::eskRegistry().sparse_steps, 12u);
+  EXPECT_EQ(causallm::eskRegistry().dense_steps, 6u);
 }
 
 /**
@@ -748,27 +728,10 @@ causallm::json tinyEs(causallm::json extra = causallm::json::object()) {
 } // namespace
 
 /**
- * @brief The self anchor proxies a layer from its own input, which is its
- * real (pre-RoPE) query: ES then routes exactly like RocketKV.
+ * @brief ES-Mid builds the next layer's proxy from the mid tap, routes every
+ * decode step of layers 1-2 and keeps the graph of an ES-off model unchanged.
  */
-TEST(ESKModelTest, SelfAnchorMatchesRocketKV) {
-  std::string log;
-  const auto rocket =
-    runTinyQwen3("SelfRocket", {{"earlyselectkv", tinyRocket()}});
-  const auto self = runTinyQwen3(
-    "Self", {{"earlyselectkv", tinyEs({{"anchor", "self"}})}}, &log);
-  EXPECT_EQ(self, rocket) << log;
-  // layers 0..2 proxy themselves at every decode step; layer 0 stays dense
-  EXPECT_EQ(logValue(log, "[EarlySelectKV] stats", "proxy_calls"), "18");
-  EXPECT_EQ(logValue(log, "[EarlySelectKV] stats", "sparse_steps"), "12");
-}
-
-/**
- * @brief ES-In, ES-Mid and ES-Mix build the next layer's proxy from the
- * right tap, route every decode step of layers 1-2 and keep the graph of an
- * ES-off model unchanged.
- */
-TEST(ESKModelTest, AnchorsRouteAndTapsOnlyWithEs) {
+TEST(ESKModelTest, ProxiesRouteAndTapsOnlyWithEs) {
   TinyQwen3CausalLM *off = nullptr, *es = nullptr;
   runTinyQwen3("TapsOff", {{"earlyselectkv", tinyRocket()}}, nullptr, &off);
   ASSERT_NE(off, nullptr);
@@ -777,28 +740,17 @@ TEST(ESKModelTest, AnchorsRouteAndTapsOnlyWithEs) {
   runTinyQwen3("TapsPlain", causallm::json::object(), nullptr, &plain);
   EXPECT_EQ(countTaps(*plain), 0u);
 
-  std::map<std::string, std::string> texts;
-  for (const char *anchor : {"in", "mid", "mix"}) {
-    std::string log;
-    TinyQwen3CausalLM **keep = std::string(anchor) == "mid" ? &es : nullptr;
-    texts[anchor] = runTinyQwen3(
-      std::string("Anchor_") + anchor,
-      {{"earlyselectkv", tinyEs({{"anchor", anchor}, {"mid_until_layer", 1}})}},
-      &log, keep);
-    EXPECT_FALSE(texts[anchor].empty());
-    EXPECT_NE(log.find(std::string("[EarlySelectKV] mode=es anchor=") + anchor),
-              std::string::npos)
-      << log;
-    // targets 1 and 2 at each of the 6 decode steps
-    EXPECT_EQ(logValue(log, "[EarlySelectKV] stats", "proxy_calls"), "12")
-      << anchor << "\n"
-      << log;
-    EXPECT_EQ(logValue(log, "[EarlySelectKV] stats", "sparse_steps"), "12")
-      << anchor;
-  }
+  std::string log;
+  const auto text =
+    runTinyQwen3("ProxyMid", {{"earlyselectkv", tinyEs()}}, &log, &es);
+  EXPECT_FALSE(text.empty());
+  EXPECT_NE(log.find("[EarlySelectKV] mode=es proxy=exact"), std::string::npos)
+    << log;
+  // targets 1 and 2 at each of the 6 decode steps
+  EXPECT_EQ(causallm::eskRegistry().proxy_calls, 12u);
+  EXPECT_EQ(causallm::eskRegistry().sparse_steps, 12u);
   ASSERT_NE(es, nullptr);
-  EXPECT_EQ(countTaps(*es), 6u); // in + mid per block
-  // mix with T = 1: target 1 reads mid, target 2 reads in (proxy count)
+  EXPECT_EQ(countTaps(*es), 3u); // one mid tap per block
 }
 
 /**
@@ -863,35 +815,6 @@ TEST(ESKModelTest, FullRankLowRankMatchesExact) {
     &log, nullptr, write_file);
   std::remove(path.c_str());
   EXPECT_EQ(low, exact) << log;
-  EXPECT_NE(log.find("[EarlySelectKV] mode=es anchor=mid proxy=lowrank"),
+  EXPECT_NE(log.find("[EarlySelectKV] mode=es proxy=lowrank"),
             std::string::npos);
-}
-
-/**
- * @brief The fidelity log does not change the tokens; it reports, per routed
- * layer, masses in [0, 1] and the route equal to the configured anchor.
- */
-TEST(ESKModelTest, FidelityLogKeepsOutput) {
-  const auto plain = runTinyQwen3("FidOff", {{"earlyselectkv", tinyEs()}});
-  std::string log;
-  const auto fid = runTinyQwen3(
-    "FidOn", {{"earlyselectkv", tinyEs({{"fidelity", true}})}}, &log);
-  EXPECT_EQ(fid, plain);
-  for (const char *layer : {"1", "2"}) {
-    const std::string prefix =
-      std::string("[EarlySelectKV] fidelity layer=") + layer;
-    ASSERT_EQ(logValue(log, prefix, "steps"), "6") << log;
-    for (const char *key : {"mass_real", "mass_route", "mass_in", "mass_mid",
-                            "overlap_route", "overlap_in", "overlap_mid"}) {
-      const double v = std::stod(logValue(log, prefix, key));
-      EXPECT_GE(v, 0.0) << key;
-      EXPECT_LE(v, 1.0 + 1e-6) << key;
-    }
-    // the route is the mid anchor
-    EXPECT_EQ(logValue(log, prefix, "mass_route"),
-              logValue(log, prefix, "mass_mid"));
-    EXPECT_EQ(logValue(log, prefix, "overlap_route"),
-              logValue(log, prefix, "overlap_mid"));
-  }
-  EXPECT_EQ(logValue(log, "[EarlySelectKV] fidelity layer=0", "steps"), "");
 }
