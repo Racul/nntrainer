@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * @file dropkv.h
+ * @date 22 October 2026
  * @brief DropKV CPU reference scorer, arXiv:2610.22130v1.
+ * @author jm020827 <jmsmlove02@snu.ac.kr>
+ * @bug No known bugs except for NYI items
  */
 #ifndef __CAUSALLM_DROPKV_H__
 #define __CAUSALLM_DROPKV_H__

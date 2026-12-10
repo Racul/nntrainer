@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-/** @brief DropKV scoring, allocation, position and model integration tests. */
+/**
+ * @file unittest_causallm_dropkv.cpp
+ * @date 22 October 2026
+ * @brief DropKV scoring, allocation, position and model integration tests.
+ * @author jm020827 <jmsmlove02@snu.ac.kr>
+ * @bug No known bugs except for NYI items
+ */
 #include <causallm_test_utils.h>
 #include <dropkv.h>
 #include <gtest/gtest.h>
