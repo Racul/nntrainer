@@ -202,8 +202,9 @@ struct ESKConfig {
       throw std::invalid_argument("EarlySelectKV token_budget must be >= 2");
     if (window == 0)
       throw std::invalid_argument("EarlySelectKV window must be positive");
-    if (kernel == 0 || kernel % 2 == 0)
-      throw std::invalid_argument("EarlySelectKV kernel must be odd");
+    if (kernel == 0 || kernel % 2 == 0 || kernel > 65535)
+      throw std::invalid_argument(
+        "EarlySelectKV kernel must be odd and at most 65535");
     if (mode != ESKMode::ES &&
         (anchor != ESKAnchor::Mid || proxy != ESKProxy::Exact || fidelity))
       throw std::invalid_argument(

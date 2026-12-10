@@ -137,6 +137,15 @@ TEST(ESKAlgo, ConfigParseValidateRoundTrip) {
   EXPECT_THROW(bad.validate(), std::invalid_argument);
 }
 
+TEST(ESKAlgo, RejectsHugeKernel_n) {
+  for (const char *kernel : {"65537", "4294967295"}) {
+    ESKConfig c;
+    c.set("mode", "rocketkv");
+    c.set("kernel", kernel);
+    EXPECT_THROW(c.validate(), std::invalid_argument) << kernel;
+  }
+}
+
 TEST(ESKAlgo, RoundAndChunkSizeMatchPython) {
   EXPECT_EQ(causallm::eskRoundHalfEven(0.5), 0);
   EXPECT_EQ(causallm::eskRoundHalfEven(1.5), 2);
