@@ -3287,9 +3287,10 @@ void MHACoreLayer::one_batch_incremental_forwarding(
 
   /// @todo replace step_size into input height
   unsigned int step_size = to - from;
-  // Physical rows: identical to cache_index unless EarlySelectKV compacted
-  // the prompt rows.
-  unsigned int cache_from = static_cast<unsigned int>(cacheRow(cache_index));
+  // EarlySelectKV moves rows down by the removed count (never together with a
+  // ring, whose wrap the code below handles from the absolute position).
+  unsigned int cache_from =
+    cache_index - static_cast<unsigned int>(esk_.removed());
   unsigned int cache_to = cache_from + step_size;
 
   // NNTR_KVHASH: hash this layer's SVM K/V cache so two runs of
