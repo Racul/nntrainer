@@ -31,6 +31,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <sstream>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -399,6 +400,27 @@ void CausalLM::setupParameters(json &cfg, json &generation_cfg,
     SAMPLING_SEED = causallm::kDefaultSamplingSeed;
   rng.seed(SAMPLING_SEED);
   global_token_len = 0;
+
+  // Optional RocketKV; omitting "earlyselectkv" keeps the existing path.
+  esk_config_.clear();
+  if (nntr_cfg.contains("earlyselectkv")) {
+    const auto &settings = nntr_cfg.at("earlyselectkv");
+    if (!settings.is_object())
+      throw std::invalid_argument("earlyselectkv must be a JSON object");
+    causallm::ESKConfig config;
+    for (const auto &item : settings.items())
+      config.set(item.key(), item.value().is_string()
+                               ? item.value().get<std::string>()
+                               : item.value().dump());
+    config.validate();
+    if (cfg.value("model_type", std::string()) != "qwen3" ||
+        nntr_cfg.value("model_tensor_type", std::string()) != "FP32-FP32" ||
+        nntr_cfg.value("fc_layer_dtype", std::string("FP32")) != "FP32" ||
+        nntr_cfg.value("fsu", false))
+      throw std::invalid_argument(
+        "EarlySelectKV currently supports Qwen3 FP32-FP32 without FSU");
+    esk_config_ = config.serialize();
+  }
 }
 
 void CausalLM::allocateAndBindKVCache() {
@@ -947,6 +969,9 @@ std::string CausalLM::kvCacheModelTag() const {
 }
 
 void CausalLM::save_kvcache(std::string path, int to_) {
+  if (!esk_config_.empty())
+    throw std::invalid_argument(
+      "EarlySelectKV does not support serialized KV caches");
   if (!kv_cache.isAllocated()) {
     throw std::runtime_error(
       "save_kvcache called before allocateAndBindKVCache()");
@@ -991,6 +1016,9 @@ void CausalLM::setPrecomputedKVCache(const std::string &path,
 }
 
 void CausalLM::load_kvcache(std::string path, int to_) {
+  if (!esk_config_.empty())
+    throw std::invalid_argument(
+      "EarlySelectKV does not support serialized KV caches");
   if (!kv_cache.isAllocated()) {
     allocateAndBindKVCache();
   }
@@ -1004,6 +1032,9 @@ void CausalLM::load_kvcache(std::string path, int to_) {
 
 unsigned int CausalLM::resumeFromKVCacheFile(const std::string &path,
                                              unsigned int token_len) {
+  if (!esk_config_.empty())
+    throw std::invalid_argument(
+      "EarlySelectKV does not support serialized KV caches");
   if (!kv_cache.isAllocated()) {
     allocateAndBindKVCache();
   }
@@ -1329,6 +1360,69 @@ void CausalLM::registerCustomLayers() {
 #endif
 }
 
+void CausalLM::setupEarlySelectKV(unsigned int init_len) {
+  if (!init_len)
+    throw std::invalid_argument("EarlySelectKV requires a nonempty prompt");
+  const causallm::ESKConfig config = causallm::ESKConfig::parse(esk_config_);
+  // the official budget counts every new token, the prefill's one included
+  const unsigned int max_new = static_cast<unsigned int>(NUM_TO_GENERATE) + 1;
+  auto layer_index = [this](const std::string &name,
+                            const std::string &suffix) -> int {
+    if (name.compare(0, 5, "layer") != 0 || name.size() <= suffix.size() + 5 ||
+        name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0)
+      return -1;
+    const std::string digits = name.substr(5, name.size() - 5 - suffix.size());
+    try {
+      const unsigned int index = causallm::ESKConfig::parseUnsigned(digits);
+      return index < static_cast<unsigned int>(NUM_LAYERS)
+               ? static_cast<int>(index)
+               : -1;
+    } catch (const std::exception &) {
+      return -1;
+    }
+  };
+
+  // Every MHA layer gets the settings and its run identity (the layer index
+  // decides which leading layers stay dense).
+  std::vector<bool> seen(static_cast<size_t>(NUM_LAYERS), false);
+  auto configure = [&](ml::train::Layer &layer, nntrainer::RunLayerContext &,
+                       void *) {
+    const std::string &name = layer.getName();
+    int index = -1;
+    if (layer.getType() != causallm::MHACoreLayer::type ||
+        (index = layer_index(name, "_attention")) < 0)
+      return;
+    if (seen[index])
+      throw std::invalid_argument("Duplicate EarlySelectKV layer " + name);
+    layer.setProperty({"earlyselectkv=" + esk_config_,
+                       "earlyselectkv_run=" + std::to_string(index) + "," +
+                         std::to_string(init_len) + "," +
+                         std::to_string(max_new)});
+    seen[index] = true;
+  };
+  model->forEachLayer(configure, nullptr);
+  if (std::count(seen.begin(), seen.end(), true) != NUM_LAYERS)
+    throw std::invalid_argument(
+      "EarlySelectKV requires an MHA cache in every layer");
+
+  // Like an on-demand cache, hold no KV pages before the prefill: each layer
+  // faults in its prompt rows and releases what Stage 1 removes.
+  for (int i = 0; i < NUM_LAYERS; ++i) {
+    causallm::eskReleaseRows(kv_cache.getKeyCache(i), 0);
+    causallm::eskReleaseRows(kv_cache.getValueCache(i), 0);
+  }
+
+  const causallm::ESKBudgets b =
+    causallm::eskBudgets(init_len, max_new, config.token_budget,
+                         static_cast<unsigned int>(HEAD_DIM));
+  std::ostringstream line;
+  line << "[EarlySelectKV] mode=" << causallm::ESKConfig::name(config.mode);
+  line << " budget=" << config.token_budget << " prompt=" << init_len
+       << " kept=" << b.kept << " topk=" << b.topk << " page=" << b.page
+       << " r=" << b.channels << " skip_layers=" << config.skip_layers;
+  std::clog << line.str() << std::endl;
+}
+
 void CausalLM::run(const WSTR prompt, bool do_sample, const WSTR system_prompt,
                    const WSTR tail_prompt, bool log_output) {
 
@@ -1348,6 +1442,14 @@ void CausalLM::run(const WSTR prompt, bool do_sample, const WSTR system_prompt,
     throw std::runtime_error("CausalLM model is not initialized. Please call "
                              "initialize() before run().");
   }
+
+  if (!esk_config_.empty() &&
+      (BATCH_SIZE != 1 || SKIP_PREFILL || USE_KVCACHE ||
+       global_token_len != 0 || causallm_engine() != "cpu" ||
+       prefillDriveChunk() != 0 || NUM_TO_GENERATE <= 0))
+    throw std::invalid_argument(
+      "EarlySelectKV requires a fresh batch-one CPU run with a token cap and "
+      "without skipped, cached or chunked prefill");
 
   struct StreamerEndGuard {
     BaseStreamer *streamer;
@@ -1519,6 +1621,8 @@ void CausalLM::run(const WSTR prompt, bool do_sample, const WSTR system_prompt,
   _input.clear();
 
   unsigned int init_len = init_input.size();
+  if (!esk_config_.empty())
+    setupEarlySelectKV(init_len);
   float *input_sample =
     (float *)malloc(sizeof(float) * BATCH_SIZE * MAX_SEQ_LEN);
   std::vector<bool> eos_list(BATCH_SIZE, false);
