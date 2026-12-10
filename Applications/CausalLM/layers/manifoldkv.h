@@ -10,7 +10,7 @@
 
 namespace causallm {
 struct ManifoldKVConfig {
-  double keep_ratio = 1.0;
+  double keep_ratio = 0.8;
   unsigned int centroid_window = 0;
   void validate() const {
     if (!std::isfinite(keep_ratio) || keep_ratio <= 0 || keep_ratio > 1)

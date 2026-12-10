@@ -164,14 +164,6 @@ public:
     live = static_cast<unsigned int>(keep);
   }
 
-  void reserve(unsigned int heads, unsigned int dim, unsigned int capacity) {
-    std::vector<std::vector<unsigned int>> ids(heads,
-                                               std::vector<unsigned int>(live));
-    for (auto &head_ids : ids)
-      std::iota(head_ids.begin(), head_ids.end(), 0u);
-    compact(ids, dim, capacity);
-  }
-
   size_t bytes() const {
     return static_cast<size_t>(key.height()) * key.width() * 2 *
            sizeof(uint16_t);

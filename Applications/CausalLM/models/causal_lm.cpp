@@ -405,9 +405,9 @@ void CausalLM::setupParameters(json &cfg, json &generation_cfg,
     if (!settings.is_object())
       throw std::invalid_argument("manifoldkv must be a JSON object");
     if (settings.value("enabled", false)) {
+      const auto keep_ratio = settings.value("keep_ratio", json(0.8)).dump();
       ManifoldKVConfig method;
-      method.keep_ratio =
-        kvRatio(settings.value("keep_ratio", json(0.8)).dump());
+      method.keep_ratio = kvRatio(keep_ratio);
       method.centroid_window =
         kvUnsigned(settings.value("centroid_window", json(0)).dump());
       method.validate();
@@ -421,9 +421,7 @@ void CausalLM::setupParameters(json &cfg, json &generation_cfg,
           "ManifoldKV requires Qwen3 FP32-FP32 CPU, batch one, fresh full "
           "prefill, bounded generation, no skip_prefill/int8/ring/cache file");
       compact_kv_properties_ = {
-        "manifoldkv_enabled=1",
-        "manifoldkv_keep_ratio=" +
-          settings.value("keep_ratio", json(0.8)).dump(),
+        "manifoldkv_enabled=1", "manifoldkv_keep_ratio=" + keep_ratio,
         "manifoldkv_centroid_window=" + std::to_string(method.centroid_window)};
     }
   }
