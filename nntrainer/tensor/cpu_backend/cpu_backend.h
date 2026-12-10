@@ -42,6 +42,7 @@
 #include <common.h>
 #include <cstdint>
 #include <tensor_dim.h>
+#include <vector>
 
 #ifdef ENABLE_FP16
 /**
@@ -552,92 +553,6 @@ extern void nntr_gemm_qai8dxp_qsi4cxp_packed(
   void *rhs_packed_mtx_qs4cx, T *dst_act_mtx_f32, uint32_t idx_variant,
   bool transB = true, T lower_bound = std::numeric_limits<T>::lowest(),
   T upper_bound = std::numeric_limits<T>::max());
-
-/**
- * @brief get size of memory to allocate for rhs weight packing of qsi8d32p to
- * qsi4c32p
- *
- * @param n row length if not transposed
- * @param k col length if not transposed
- * @return size_t size of memory to allocate
- */
-extern size_t nntr_get_rhs_packed_size_qsi8d32p_qsi4c32p(size_t n, size_t k,
-                                                         uint32_t idx_variant,
-                                                         bool transB);
-
-/**
- * @brief rhs matrix packing for qsi8d32p_qsi4c32p format
- *
- * @param n row length if not transposed
- * @param k col length if not transposed
- * @param rhs_packed_mtx_qs4cx dst* to store results
- * @param rhs_native_mtx_qs4cx input matrix data
- * @param rhs_scales_f32 input qparam data
- * @param transB rather the matrix is transposed or not
- */
-extern void nntr_qsi8d32p_qsi4c32p_rhs_pack(size_t n, size_t k,
-                                            void *rhs_packed_mtx_qs4cx,
-                                            void *rhs_native_mtx_qs4cx,
-                                            void *rhs_scales_f32,
-                                            uint32_t idx_variant, bool transB);
-
-/**
- * @brief qs4c32 quantization of (n*k) matrix with block size 32.
- * qsi4c32p refers to quantized symmetric 4-bit quantization with block size 32.
- *
- * @param n N length of the matrix
- * @param k K length of the matrix (must be divisible by bl)
- * @param bl block length (typically 32)
- * @param rhs_native_mtx_f32 matrix data before quantization to load
- * @param rhs_native_mtx_qs4c32 matrix data after quantization to store
- */
-extern void nntr_quant_qs4c32_f32(size_t n, size_t k, size_t bl,
-                                  void *rhs_native_mtx_f32,
-                                  void *rhs_native_mtx_qs4c32);
-
-/**
- * @brief GEMM of qsi8d32p runtime-quantized activation and offline qsi4c32p
- * quantized weight
- *
- * @tparam T dataType of input activation and output matrices
- * @param m M length of the matrix
- * @param n N length of the matrix
- * @param k K length of the matrix
- * @param lhs_native_mtx activation (not quantized)
- * @param rhs_native_mtx_qs4cx offline quantized weight
- * @param rhs_scales scale factor vector of quantized weight
- * @param dst_mtx dst matrix
- * @param lower_bound lower bound to clamp
- * @param upper_bound upper bound to clamp
- * @param transB Choose weight data to be transposed or not. Default value
- * regards the weight to be transpoed.
- */
-template <typename T = float>
-extern uint32_t nntr_gemm_qsi8d32p_qsi4c32p_unpacked(
-  size_t m, size_t n, size_t k, void *lhs_native_mtx,
-  void *rhs_native_mtx_qs4cx, void *rhs_scales, T *dst_mtx, bool transB = true,
-  T lower_bound = std::numeric_limits<T>::lowest(),
-  T upper_bound = std::numeric_limits<T>::max());
-
-/**
- * @brief run qsi8d32p_qsi4c32p GEMM with offline weight packing
- *
- * @param m M for (M, K) * (K, N) = (M, N) in noTrans GEMM
- * @param n N for (M, K) * (K, N) = (M, N) in noTrans GEMM
- * @param k K for (M, K) * (K, N) = (M, N) in noTrans GEMM
- * @param lhs_native_mtx_f32 activation
- * @param rhs_packed_mtx_qs4cx qs4cx quantized weight, packed already
- * @param dst_act_mtx_f32 dst data
- * @param transB rather the weight matrix is transposed or not
- * @param lower_bound clipping param
- * @param upper_bound clipping param
- */
-template <typename T = float>
-extern void nntr_gemm_qsi8d32p_qsi4c32p_packed(
-  size_t m, size_t n, size_t k, void *lhs_native_mtx_f32,
-  void *rhs_packed_mtx_qs4cx, T *dst_act_mtx_f32, uint32_t idx_variant,
-  bool transB = true, T lower_bound = std::numeric_limits<T>::lowest(),
-  T upper_bound = std::numeric_limits<T>::max());
 #endif
 // init_backend() is declared in compute_ops.h (canonical location).
 
@@ -1106,6 +1021,29 @@ extern void gemm_q4_0(const unsigned int M, const unsigned int N,
                       const unsigned int ldc);
 
 /**
+ * @brief q4_0 GEMM against several weights : A (M,K) * Ws[i].T (Ns[i],K)
+ *
+ * Quantizes A to q8_0 once and walks every weight inside a single parallel
+ * region, so the activation packing and the thread barrier are paid once
+ * rather than once per weight. Only profitable for M > 1.
+ *
+ * @param M Original row size of output
+ * @param Ns Original col size of each output
+ * @param K Hidden size, shared by every weight
+ * @param A Input activation to be online-runtime quantized to q8_0 format
+ * @param lda Leading dimension of A
+ * @param Bs Offline-quantized transposed weights
+ * @param ldbs Leading dimension of each B
+ * @param Cs float* outputs
+ * @param ldcs Leading dimension of each C
+ */
+extern void gemm_q4_0(const unsigned int M, std::vector<unsigned int> Ns,
+                      const unsigned int K, const float *A,
+                      const unsigned int lda, std::vector<void *> Bs,
+                      std::vector<unsigned int> ldbs, std::vector<float *> Cs,
+                      std::vector<unsigned int> ldcs);
+
+/**
  * @brief q4_K GEMM : A (M,K) * W.T (N,K) = O (M,N)
  *
  * @param M Original row size of output
@@ -1462,6 +1400,40 @@ extern void compute_rotary_emb_value(unsigned int width, unsigned int dim,
 extern void rms_norm_wrt_width_fp32_intrinsic(const float *__restrict X,
                                               float *__restrict Y, size_t H,
                                               size_t W, float epsilon);
+/**
+ * @brief layer normalization w.r.t. width in H*W matrix input,
+ *        Y = (X - mean) / sqrt(var + epsilon) * gamma + beta per row
+ *
+ * @param X input
+ * @param gamma scale, W elements
+ * @param beta shift, W elements
+ * @param Y output, may alias X (in-place)
+ * @param H height of input matrix
+ * @param W width of input matrix
+ * @param epsilon epsilon added to the variance
+ */
+extern void layernorm_wrt_width_fp32(const float *X,
+                                     const float *__restrict gamma,
+                                     const float *__restrict beta, float *Y,
+                                     size_t H, size_t W, float epsilon);
+#ifdef ENABLE_FP16
+/**
+ * @brief FP16 in / out layer normalization w.r.t. width, FP32 accumulation
+ *
+ * @param X input
+ * @param gamma scale, W elements
+ * @param beta shift, W elements
+ * @param Y output, may alias X (in-place)
+ * @param H height of input matrix
+ * @param W width of input matrix
+ * @param epsilon epsilon added to the variance
+ */
+extern void layernorm_wrt_width_fp16(const _FP16 *X,
+                                     const _FP16 *__restrict gamma,
+                                     const _FP16 *__restrict beta, _FP16 *Y,
+                                     size_t H, size_t W, float epsilon);
+#endif
+
 /**
  * @brief rms normalization computation w.r.t. width in H*W matrix input
  *
