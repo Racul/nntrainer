@@ -416,6 +416,9 @@ protected:
   bool SAVE_KVCACHE;
   bool USE_KVCACHE;
   bool SKIP_PREFILL;
+  /** @brief Configure every layer for an EarlySelectKV run of a prompt. */
+  void setupEarlySelectKV(unsigned int init_len);
+  std::string esk_config_; /**< serialized EarlySelectKV settings */
   /**
    * @brief nntr_config.json "repetition_penalty". Divides positive logits of
    *        already-generated tokens (multiplies negative ones), so > 1
