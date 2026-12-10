@@ -23,6 +23,7 @@ public:
   ManifoldKVConfig config;
   CompactKVCache cache;
   bool active = false;
+  unsigned int max_new = 0; ///< generation reserve of the current run
   bool enabled() const { return active; }
 
   bool consumeProperty(const std::string &key, const std::string &value) {
@@ -36,6 +37,8 @@ public:
       config.centroid_window = kvUnsigned(value);
     else if (key == "manifoldkv_layer")
       cache.layer = kvUnsigned(value);
+    else if (key == "manifoldkv_max_new_tokens")
+      max_new = kvUnsigned(value);
     else if (key == "manifoldkv_prompt_length") {
       config.validate();
       cache.reset(kvUnsigned(value));

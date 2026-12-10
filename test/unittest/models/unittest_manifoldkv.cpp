@@ -325,4 +325,26 @@ TEST(ManifoldKV, TinyModelLogsOnceForLayerZero_p) {
   EXPECT_EQ(lines, 1u);
   EXPECT_NE(log.find("[ManifoldKV layer=0] prompt="), std::string::npos);
 }
+
+TEST(ManifoldKV, TinyModelGenerationCapRaisedAfterInit_p) {
+  const auto files =
+    causallm_test::makeTinyCausalLMFiles("ManifoldKV", "reserve", "FP32");
+  auto cfg = tinyQwen3Config(1);
+  auto generation = causallm_test::makeTinyGenerationConfig();
+  auto nntr = causallm_test::makeTinyNntrainerConfig(
+    files.tokenizer_path, causallm_test::makeTinyFp32DataType());
+  nntr["init_seq_len"] = 7;
+  nntr["max_seq_len"] = 16;
+  nntr["num_to_generate"] = 2;
+  nntr["manifoldkv"] = {{"enabled", true}, {"keep_ratio", .5}};
+  TinyQwen3 model(cfg, generation, nntr);
+  model.initializeModel();
+  zeroTinyWeights(model);
+
+  // The compact cache is sized per run, not from the value at graph build.
+  model.setNumToGenerate(6);
+  EXPECT_NO_THROW(model.runPrompt("hello tok4 hello tok4 hello tok4"));
+  EXPECT_TRUE(model.hasRun());
+  EXPECT_EQ(model.getPerformanceMetrics().generation_tokens, 6u);
+}
 } // namespace
