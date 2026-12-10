@@ -73,6 +73,25 @@ float cacheAt(const nntrainer::Tensor &tensor, size_t row, size_t col) {
   return RKVView::of(tensor).at(row, col);
 }
 
+/** @brief M3 on a cache view: packs rows [0, cand) and scores them. */
+void rkvImportance(const float *obs_q, unsigned int a, unsigned int heads_q,
+                   const RKVView &key, unsigned int cand, unsigned int heads_kv,
+                   unsigned int head_dim, unsigned int kernel,
+                   std::vector<float> &out) {
+  causallm::RKVPacked packed;
+  packed.pack(key, cand, heads_kv, head_dim);
+  causallm::rkvImportancePacked(obs_q, a, heads_q, packed, cand, kernel, out);
+}
+
+/** @brief M4 on a cache view: packs rows [0, n) and scores them. */
+void rkvRedundancy(const RKVView &key, unsigned int n, unsigned int heads_kv,
+                   unsigned int head_dim, float threshold, unsigned int beta,
+                   std::vector<float> &out) {
+  causallm::RKVPacked packed;
+  packed.pack(key, n, heads_kv, head_dim);
+  causallm::rkvRedundancyPacked(packed, threshold, beta, out);
+}
+
 /** @brief F.max_pool1d(kernel, stride 1, padding kernel // 2) in double. */
 std::vector<double> referencePool(const std::vector<double> &in,
                                   unsigned int kernel) {
@@ -374,23 +393,20 @@ struct FakeLayer {
     state.afterAttention(qt, key, value, heads_q, heads_kv, dim, from, step);
   }
 
-  /** @brief Every physical row holds the K/V of its recorded position. */
+  /** @brief Every physical row holds K and V of one position, in order. */
   void expectRowsMatchPositions() const {
-    const auto &pos = state.positions();
-    ASSERT_EQ(pos.size(), heads_kv);
-    for (unsigned int g = 0; g < heads_kv; ++g) {
-      ASSERT_EQ(pos[g].size(), state.rows());
+    for (unsigned int g = 0; g < heads_kv; ++g)
       for (unsigned int r = 0; r < state.rows(); ++r) {
+        const float pos = cacheAt(value, r, g * dim);
         if (r) {
-          ASSERT_LT(pos[g][r - 1], pos[g][r]);
+          ASSERT_LT(cacheAt(value, r - 1, g * dim), pos);
         }
-        ASSERT_EQ(cacheAt(value, r, g * dim), static_cast<float>(pos[g][r]))
-          << "head " << g << " row " << r;
         ASSERT_EQ(cacheAt(value, r, g * dim + 1), static_cast<float>(g));
         for (unsigned int d = 0; d < dim; ++d)
-          ASSERT_EQ(cacheAt(key, r, g * dim + d), keyValue(pos[g][r], g, d));
+          ASSERT_EQ(cacheAt(key, r, g * dim + d),
+                    keyValue(static_cast<unsigned int>(pos), g, d))
+            << "head " << g << " row " << r;
       }
-    }
   }
 };
 
@@ -508,7 +524,7 @@ TEST(RKVTest, ObservationRing) {
   const auto q = randomValues(23 * width, 7);
   FakeLayer layer(hq, hkv, dim, 64, nntrainer::Tdatatype::FP32);
   layer.state.consumeProperty("rkv", config);
-  layer.state.consumeProperty("rkv_run", "0,20");
+  layer.state.consumeProperty("rkv_run", "20");
   layer.step(0, 20, std::vector<float>(q.begin(), q.begin() + 20 * width));
   auto obs = layer.state.observations();
   EXPECT_EQ(obs,
@@ -524,7 +540,7 @@ TEST(RKVTest, ObservationRing) {
 
   FakeLayer short_layer(hq, hkv, dim, 64, nntrainer::Tdatatype::FP32);
   short_layer.state.consumeProperty("rkv", config);
-  short_layer.state.consumeProperty("rkv_run", "0,5");
+  short_layer.state.consumeProperty("rkv_run", "5");
   short_layer.step(0, 5, std::vector<float>(q.begin(), q.begin() + 5 * width));
   EXPECT_EQ(short_layer.state.observations(),
             std::vector<float>(q.begin(), q.begin() + 5 * width));
@@ -540,8 +556,8 @@ TEST(RKVTest, ImportanceMatchesReference) {
   const auto k = randomValues(n * hkv * dim, 12, 2.0f);
   for (unsigned int kernel : {1u, 7u}) {
     std::vector<float> out;
-    causallm::rkvImportance(q.data(), a, hq, viewOf(k, hkv * dim), cand, hkv,
-                            dim, kernel, out);
+    rkvImportance(q.data(), a, hq, viewOf(k, hkv * dim), cand, hkv, dim, kernel,
+                  out);
     const auto ref = referenceImportance(q, k, a, hq, hkv, dim, cand, kernel);
     ASSERT_EQ(out.size(), ref.size());
     for (size_t i = 0; i < out.size(); ++i)
@@ -604,8 +620,7 @@ TEST(RKVTest, RedundancyMatchesFullMatrix) {
     for (float threshold : {0.5f, 0.95f, 0.1f, -0.2f})
       for (unsigned int beta : {1u, 2u}) {
         std::vector<float> out;
-        causallm::rkvRedundancy(viewOf(k, hkv * dim), n, hkv, dim, threshold,
-                                beta, out);
+        rkvRedundancy(viewOf(k, hkv * dim), n, hkv, dim, threshold, beta, out);
         const auto ref = referenceRedundancy(k, n, hkv, dim, threshold, beta);
         ASSERT_EQ(out.size(), ref.size());
         double worst = 0.0;
@@ -629,7 +644,7 @@ TEST(RKVTest, RedundancyRetainsNewestCopy) {
       k[copy * dim + d] = k[2 * dim + d];
   std::vector<float> code;
   // beta = 1: rows 2 and 8 retain 14, row 14 retains 8.
-  causallm::rkvRedundancy(viewOf(k, dim), n, hkv, dim, 0.9f, 1, code);
+  rkvRedundancy(viewOf(k, dim), n, hkv, dim, 0.9f, 1, code);
   EXPECT_LT(code[14], code[8]);
   EXPECT_LT(code[8], code[2]);
 }
@@ -712,8 +727,8 @@ TEST(RKVTest, LambdaOneEqualsSnapKV) {
   const auto q = randomValues(a * hq * dim, 41, 2.0f);
   const auto k = randomValues(n * hkv * dim, 42, 2.0f);
   std::vector<float> importance;
-  causallm::rkvImportance(q.data(), a, hq, viewOf(k, hkv * dim), cand, hkv, dim,
-                          7, importance);
+  rkvImportance(q.data(), a, hq, viewOf(k, hkv * dim), cand, hkv, dim, 7,
+                importance);
   const auto keep = causallm::rkvSelect(importance, {}, n, a, hkv, budget, 1.0);
   const auto ref = referenceImportance(q, k, a, hq, hkv, dim, cand, 7);
   for (unsigned int g = 0; g < hkv; ++g) {
@@ -773,7 +788,7 @@ TEST(RKVTest, CompressionSchedule) {
         "rkv", configOf({{"budget", std::to_string(c.budget)},
                          {"buffer", std::to_string(c.buffer)},
                          {"decode_compress", c.decode_compress ? "1" : "0"}}));
-      layer.state.consumeProperty("rkv_run", "3," + std::to_string(c.prompt));
+      layer.state.consumeProperty("rkv_run", std::to_string(c.prompt));
       const auto q = randomValues((c.prompt + c.decode) * width, 61);
       unsigned int rows = c.prompt, events = 0;
       layer.step(0, c.prompt,
@@ -812,7 +827,7 @@ TEST(RKVTest, CompressionSchedule) {
   // Steps must be one full prefill and then single consecutive tokens.
   FakeLayer layer(hq, hkv, dim, 64, nntrainer::Tdatatype::FP32);
   layer.state.consumeProperty("rkv", configOf({{"budget", "16"}}));
-  layer.state.consumeProperty("rkv_run", "0,10");
+  layer.state.consumeProperty("rkv_run", "10");
   EXPECT_THROW(layer.state.checkStep(0, 5, 64, 1000), std::invalid_argument);
   layer.state.checkStep(0, 10, 64, 1000);
   EXPECT_THROW(layer.state.checkStep(11, 1, 64, 1000), std::invalid_argument);
@@ -886,9 +901,9 @@ TEST(RKVTest, R1KVGolden) {
     const auto key = makeTensor(in.k, kGN, kGHkv * kGD, dtype);
     const auto view = RKVView::of(key);
     std::vector<float> imax, red;
-    causallm::rkvImportance(in.q.data(), kGA, kGHq, view, kGCand, kGHkv, kGD,
-                            kGKernel, imax);
-    causallm::rkvRedundancy(view, kGN, kGHkv, kGD, 0.5f, 1, red);
+    rkvImportance(in.q.data(), kGA, kGHq, view, kGCand, kGHkv, kGD, kGKernel,
+                  imax);
+    rkvRedundancy(view, kGN, kGHkv, kGD, 0.5f, 1, red);
     ASSERT_EQ(imax.size(), kGHkv * kGCand);
     for (size_t i = 0; i < imax.size(); ++i)
       EXPECT_NEAR(imax[i], kGoldenImportanceMax[i], 1e-5 * imax[i]) << i;
@@ -912,13 +927,12 @@ TEST(RKVTest, R1KVGolden) {
     RKVState state;
     state.consumeProperty(
       "rkv", configOf({{"budget", "12"}, {"window", "4"}, {"kernel", "7"}}));
-    state.consumeProperty("rkv_run", "0,24");
+    state.consumeProperty("rkv_run", "24");
     state.checkStep(0, kGN, 32, 1000);
     state.afterAttention(makeTensor(prompt_q, kGN, kGHq * kGD), cache_k,
                          cache_v, kGHq, kGHkv, kGD, 0, kGN);
     EXPECT_EQ(state.events(), 1u);
     EXPECT_EQ(state.removed(), kGN - kGBudget);
-    ASSERT_EQ(state.positions(), kGoldenKeepR1KV);
     for (unsigned int g = 0; g < kGHkv; ++g)
       for (unsigned int r = 0; r < kGBudget; ++r)
         for (unsigned int d = 0; d < kGD; ++d) {
@@ -940,8 +954,8 @@ TEST(RKVTest, CalSimilarityGolden) {
        {std::pair<float, const float *>{0.5f, kGoldenRedundancy05},
         std::pair<float, const float *>{0.2f, kGoldenRedundancy02}}) {
     std::vector<float> red;
-    causallm::rkvRedundancy(viewOf(in.k, kGHkv * kGD), kGN, kGHkv, kGD,
-                            item.first, 1, red);
+    rkvRedundancy(viewOf(in.k, kGHkv * kGD), kGN, kGHkv, kGD, item.first, 1,
+                  red);
     ASSERT_EQ(red.size(), kGHkv * kGN);
     for (size_t i = 0; i < red.size(); ++i)
       EXPECT_NEAR(red[i], item.second[i], 1e-5 * item.second[i])
@@ -1079,18 +1093,16 @@ TEST(RKVModelTest, KeepAndCoveringBudgetMatchBaseline) {
   const auto keep = runTinyQwen3("Keep", {{"rkv", {{"ratio", 0}}}}, &log);
   EXPECT_EQ(keep, base);
   EXPECT_NE(log.find("[R-KV] keep prompt=14"), std::string::npos) << log;
-  EXPECT_EQ(log.find("[R-KV layer="), std::string::npos);
 
   const auto covered = runTinyQwen3(
     "Covered", {{"rkv", {{"budget", 31}, {"window", 4}, {"buffer", 2}}}}, &log);
   EXPECT_EQ(covered, base);
   EXPECT_NE(log.find("[R-KV] budget=31 window=4"), std::string::npos) << log;
-  EXPECT_EQ(log.find("[R-KV layer="), std::string::npos) << log;
 }
 
 /**
- * @brief Prefill and decode compression under every option: each layer logs
- * the scheduled events and keeps the budget.
+ * @brief Prefill and decode compression run under every option and print
+ * one run line. The schedule itself is checked by CompressionSchedule.
  */
 TEST(RKVModelTest, CompressesAndGenerates) {
   const causallm::json base = {{"budget", 8}, {"window", 4}, {"buffer", 2}};
@@ -1117,45 +1129,10 @@ TEST(RKVModelTest, CompressesAndGenerates) {
     ASSERT_NO_THROW(text = runTinyQwen3("Compress", {{"rkv", rkv}}, &log))
       << rkv.dump();
     EXPECT_FALSE(text.empty()) << rkv.dump();
-    const unsigned int budget =
-      rkv.contains("budget") ? rkv["budget"].get<unsigned int>() : 7u;
-    const unsigned int buffer = rkv["buffer"].get<unsigned int>();
-    const bool decode = rkv.value("decode_compress", true);
-    for (const char *layer : {"[R-KV layer=0]", "[R-KV layer=1]"}) {
-      const auto events = logValues(log, layer, "event");
-      const auto pos = logValues(log, layer, "pos");
-      const auto rows = logValues(log, layer, "rows");
-      const auto kept = logValues(log, layer, "kept");
-      ASSERT_FALSE(events.empty()) << rkv.dump() << "\n" << log;
-      EXPECT_EQ(events[0], "prefill");
-      EXPECT_EQ(pos[0], std::to_string(kTinyPromptTokens - 1));
-      EXPECT_EQ(rows[0], std::to_string(kTinyPromptTokens));
-      for (size_t e = 0; e < events.size(); ++e) {
-        EXPECT_EQ(kept[e], std::to_string(budget)) << rkv.dump();
-        if (e == 0)
-          continue;
-        EXPECT_EQ(events[e], "decode");
-        const unsigned int p = std::stoul(pos[e]);
-        EXPECT_EQ(p % buffer, 0u) << rkv.dump();
-        EXPECT_LE(std::stoul(rows[e]), budget + buffer);
-      }
-      // Decode positions 14.. at every buffer multiple while rows > budget.
-      size_t expected = 1;
-      if (decode) {
-        unsigned int r = budget;
-        const unsigned int last =
-          events.size() > 1 ? std::stoul(pos.back()) : kTinyPromptTokens;
-        for (unsigned int p = kTinyPromptTokens; p <= last; ++p)
-          if (++r > budget && p % buffer == 0) {
-            r = budget;
-            ++expected;
-          }
-        EXPECT_GT(events.size(), 1u) << rkv.dump();
-      }
-      EXPECT_EQ(events.size(), expected) << rkv.dump() << "\n" << log;
-    }
-    EXPECT_EQ(logValues(log, "[R-KV layer=0]", "pos"),
-              logValues(log, "[R-KV layer=1]", "pos"));
+    EXPECT_EQ(logValues(log, "[R-KV] ", "window"),
+              std::vector<std::string>{"4"})
+      << rkv.dump() << "\n"
+      << log;
   }
 }
 

@@ -28,7 +28,6 @@
 #include <engine.h>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -90,7 +89,7 @@ void clLaunchStatDump(const char *phase);
 #include <cuda_context_manager.h>
 #include <cuda_elementwise.h>
 #include <cuda_emb_gather.h> // [reload] gather LUT teardown
-#include <cuda_fc_qs4cx.h>   // [lmhead-tie-lut] tied-head LUT registration
+#include <cuda_fc_qs4cx.h> // [lmhead-tie-lut] tied-head LUT registration
 #include <cuda_runtime.h>
 #include <cuda_stream_manager.h>
 #endif
@@ -1555,35 +1554,17 @@ void CausalLM::run(const WSTR prompt, bool do_sample, const WSTR system_prompt,
   if (!rkv_config_.empty()) {
     if (!init_len)
       throw std::invalid_argument("R-KV requires a nonempty prompt");
-    // Every MHA layer gets the settings and its run identity ("layer,prompt").
-    std::vector<bool> seen(static_cast<size_t>(NUM_LAYERS), false);
+    // Every MHA layer gets the settings and the prompt length of this run.
     unsigned int layers = 0;
-    std::function<void(ml::train::Layer &, nntrainer::RunLayerContext &,
-                       void *)>
-      configure = [&](ml::train::Layer &layer, nntrainer::RunLayerContext &,
-                      void *) {
+    model->forEachLayer(
+      [&](ml::train::Layer &layer, nntrainer::RunLayerContext &, void *) {
         if (layer.getType() != causallm::MHACoreLayer::type)
           return;
-        const auto &name = layer.getName();
-        const auto end = name.find('_');
-        size_t index = seen.size();
-        if (name.compare(0, 5, "layer") == 0 && end != std::string::npos) {
-          try {
-            index = causallm::RKVConfig::parseUnsigned(name.substr(5, end - 5));
-          } catch (const std::invalid_argument &) {
-          }
-        }
-        if (index >= seen.size() || seen[index] ||
-            name != "layer" + std::to_string(index) + "_attention")
-          throw std::invalid_argument("Invalid R-KV attention layer name " +
-                                      name);
         layer.setProperty(
-          {"rkv=" + rkv_config_, "rkv_run=" + std::to_string(index) + "," +
-                                   std::to_string(init_len)});
-        seen[index] = true;
+          {"rkv=" + rkv_config_, "rkv_run=" + std::to_string(init_len)});
         ++layers;
-      };
-    model->forEachLayer(configure, nullptr);
+      },
+      nullptr);
     if (layers != static_cast<unsigned int>(NUM_LAYERS))
       throw std::invalid_argument("R-KV requires an MHA cache in every layer");
     // Like an on-demand cache, hold no KV pages before the prefill: each layer

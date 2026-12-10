@@ -20,13 +20,11 @@
 #define __CAUSALLM_RKV_H__
 
 #include <algorithm>
-#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
-#include <iostream>
 #include <limits>
 #include <numeric>
 #include <sstream>
@@ -456,17 +454,6 @@ inline void rkvImportancePacked(const float *obs_q, unsigned int a,
   });
 }
 
-/** @brief M3 on a cache view: packs rows [0, cand) and scores them. */
-inline void rkvImportance(const float *obs_q, unsigned int a,
-                          unsigned int heads_q, const RKVView &key,
-                          unsigned int cand, unsigned int heads_kv,
-                          unsigned int head_dim, unsigned int kernel,
-                          std::vector<float> &out) {
-  RKVPacked packed;
-  packed.pack(key, cand, heads_kv, head_dim);
-  rkvImportancePacked(obs_q, a, heads_q, packed, cand, kernel, out);
-}
-
 /**
  * @brief M4 on packed keys, which are normalized in place. Equals
  * cal_similarity(threshold, retain_direction="last") for beta = 1 on the
@@ -588,16 +575,6 @@ inline void rkvRedundancyPacked(RKVPacked &key, float threshold,
     for (unsigned int j = 0; j < n; ++j)
       out[g * n + j] = static_cast<float>(c[j] / total);
   });
-}
-
-/** @brief M4 on a cache view: packs rows [0, n) and scores them. */
-inline void rkvRedundancy(const RKVView &key, unsigned int n,
-                          unsigned int heads_kv, unsigned int head_dim,
-                          float threshold, unsigned int beta,
-                          std::vector<float> &out) {
-  RKVPacked packed;
-  packed.pack(key, n, heads_kv, head_dim);
-  rkvRedundancyPacked(packed, threshold, beta, out);
 }
 
 /**
@@ -735,18 +712,14 @@ public:
   const RKVConfig &config() const { return config_; }
 
   /**
-   * @brief Consume "rkv" (serialized config) and "rkv_run"
-   * ("layer,prompt"); both reset the per-run state.
+   * @brief Consume "rkv" (serialized config) and "rkv_run" (the prompt
+   * length); both reset the per-run state.
    */
   bool consumeProperty(const std::string &key, const std::string &value) {
     if (key == "rkv") {
       config_ = RKVConfig::parse(value);
     } else if (key == "rkv_run") {
-      const auto comma = value.find(',');
-      if (comma == std::string::npos)
-        throw std::invalid_argument("rkv_run needs layer,prompt");
-      layer_ = RKVConfig::parseUnsigned(value.substr(0, comma));
-      prompt_ = RKVConfig::parseUnsigned(value.substr(comma + 1));
+      prompt_ = RKVConfig::parseUnsigned(value);
       if (!prompt_)
         throw std::invalid_argument("Invalid rkv_run " + value);
     } else {
@@ -790,12 +763,6 @@ public:
   unsigned int rows() const { return rows_; }
   unsigned int budget() const { return budget_; }
   unsigned int events() const { return events_; }
-  unsigned int layer() const { return layer_; }
-
-  /** @brief Absolute position of every physical row, per KV head. */
-  const std::vector<std::vector<unsigned int>> &positions() const {
-    return pos_;
-  }
 
   /** @brief Observation queries [rows][Hq * D], oldest first. */
   std::vector<float> observations() const {
@@ -820,15 +787,13 @@ private:
     heads_q_ = heads_kv_ = head_dim_ = 0;
     ring_.clear();
     ring_rows_ = ring_head_ = 0;
-    pos_.clear();
   }
 
   void pushQueries(const nntrainer::Tensor &rotated_q, unsigned int step);
   void compress(nntrainer::Tensor &key, nntrainer::Tensor &value,
-                unsigned int n, unsigned int pos, bool prefill);
+                unsigned int n);
 
   RKVConfig config_;
-  unsigned int layer_ = 0;
   unsigned int prompt_ = 0;
   unsigned int budget_ = 0;
   unsigned int next_ = 0;
@@ -840,8 +805,7 @@ private:
   unsigned int head_dim_ = 0;
   std::vector<float> ring_; /**< [window][Hq * D], circular */
   unsigned int ring_rows_ = 0;
-  unsigned int ring_head_ = 0;                 /**< next slot */
-  std::vector<std::vector<unsigned int>> pos_; /**< [Hkv][rows] */
+  unsigned int ring_head_ = 0; /**< next slot */
 };
 
 inline void RKVState::afterAttention(
@@ -854,7 +818,6 @@ inline void RKVState::afterAttention(
     heads_q_ = heads_q;
     heads_kv_ = heads_kv;
     head_dim_ = head_dim;
-    pos_.assign(heads_kv, {});
   }
   if (!heads_q || !heads_kv || heads_q % heads_kv || !head_dim ||
       heads_q != heads_q_ || heads_kv != heads_kv_ || head_dim != head_dim_ ||
@@ -871,14 +834,11 @@ inline void RKVState::afterAttention(
   if (config_.keepOnly())
     return;
   pushQueries(rotated_q, step);
-  for (auto &rows : pos_)
-    for (unsigned int p = from; p < from + step; ++p)
-      rows.push_back(p);
 
   const bool due =
     from == 0 || (config_.decode_compress && from % config_.buffer == 0);
   if (due && n > budget_)
-    compress(key, value, n, from + step - 1, from == 0);
+    compress(key, value, n);
 }
 
 inline void RKVState::pushQueries(const nntrainer::Tensor &rotated_q,
@@ -900,17 +860,12 @@ inline void RKVState::pushQueries(const nntrainer::Tensor &rotated_q,
 }
 
 inline void RKVState::compress(nntrainer::Tensor &key, nntrainer::Tensor &value,
-                               unsigned int n, unsigned int pos, bool prefill) {
-  using clock = std::chrono::steady_clock;
-  auto ms = [](clock::time_point a, clock::time_point b) {
-    return std::chrono::duration<double, std::milli>(b - a).count();
-  };
+                               unsigned int n) {
   const unsigned int window = config_.window;
   // n > budget > window rows were processed, so the window is full.
   if (ring_rows_ != window || n <= window)
     throw std::logic_error("R-KV observation window is not full");
   const unsigned int cand = n - window;
-  const auto start = clock::now();
 
   RKVPacked packed;
   packed.pack(RKVView::of(key), n, heads_kv_, head_dim_);
@@ -920,12 +875,10 @@ inline void RKVState::compress(nntrainer::Tensor &key, nntrainer::Tensor &value,
     rkvImportancePacked(obs.data(), window, heads_q_, packed, cand,
                         config_.kernel, importance);
   }
-  const auto scored = clock::now();
   std::vector<float> redundancy;
   if (config_.lambda < 1.0)
     rkvRedundancyPacked(packed, static_cast<float>(config_.threshold),
                         config_.retain, redundancy);
-  const auto similar = clock::now();
   packed = RKVPacked();
 
   const auto keep = rkvSelect(importance, redundancy, n, window, heads_kv_,
@@ -941,28 +894,12 @@ inline void RKVState::compress(nntrainer::Tensor &key, nntrainer::Tensor &value,
   unsigned char *value_data = value.getData<unsigned char>();
   rkvCompact(key_data, row_bytes, head_bytes, keep);
   rkvCompact(value_data, row_bytes, head_bytes, keep);
-  for (unsigned int g = 0; g < heads_kv_; ++g) {
-    std::vector<unsigned int> kept(keep[g].size());
-    for (size_t r = 0; r < keep[g].size(); ++r)
-      kept[r] = pos_[g][keep[g][r]];
-    pos_[g] = std::move(kept);
-  }
   const unsigned int kept = static_cast<unsigned int>(keep[0].size());
   removed_ += n - kept;
   rows_ = kept;
   ++events_;
   rkvReleaseRows(key_data, row_bytes, kept, n);
   rkvReleaseRows(value_data, row_bytes, kept, n);
-  const auto done = clock::now();
-
-  std::ostringstream line;
-  line << "[R-KV layer=" << layer_
-       << "] event=" << (prefill ? "prefill" : "decode") << " pos=" << pos
-       << " rows=" << n << " kept=" << kept
-       << " importance_ms=" << ms(start, scored)
-       << " redundancy_ms=" << ms(scored, similar)
-       << " compact_ms=" << ms(similar, done);
-  std::clog << line.str() << std::endl;
 }
 
 } // namespace causallm
