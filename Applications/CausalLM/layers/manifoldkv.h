@@ -87,9 +87,11 @@ public:
         ids[h] = kvTop(scores(k, cache.live, d, config.centroid_window), keep);
       }
       cache.compact(ids, d, keep + max_new);
-      std::clog << "[ManifoldKV layer=" << cache.layer
-                << "] prompt=" << cache.prompt << " retained=" << cache.live
-                << " allocated_kv_bytes=" << cache.bytes() << std::endl;
+      // One line per prefill: every layer keeps the same number of rows.
+      if (cache.layer == 0)
+        std::clog << "[ManifoldKV layer=" << cache.layer
+                  << "] prompt=" << cache.prompt << " retained=" << cache.live
+                  << " allocated_kv_bytes=" << cache.bytes() << std::endl;
     }
     cache.next += step;
   }
