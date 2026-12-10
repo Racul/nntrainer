@@ -1297,10 +1297,18 @@ void MHACoreLayer::forwardCompactKV(nntrainer::RunLayerContext &context,
   const auto max_step =
     std::get<nntrainer::props::MaxTimestep>(mha_core_props).get();
   const auto max_new = std::get<props::MaxNewTokens>(mha_core_props).get();
+  // Same engine rule as causallm_engine(), which the model-level check uses:
+  // with OpenCL an unset NNTR_ENGINE means gpu, without it only cuda leaves
+  // the CPU.
+#if defined(ENABLE_OPENCL)
+  const bool cpu_engine = nntr_engine_env() == "cpu";
+#else
+  const bool cpu_engine = nntr_engine_env() != "cuda";
+#endif
   if (training || !use_external_cache || kv_int8 || use_sink || !is_causal ||
       local_window_size != UINT_MAX || kv_ring_cap || skip_prefill ||
       std::get<props::AttnLogitSoftcapping>(mha_core_props).get() != 0 ||
-      nntr_engine_env() != "cpu")
+      !cpu_engine)
     throw std::invalid_argument(
       "Compressed KV requires CPU full causal attention");
   state.checkStep(cache_index, step,
