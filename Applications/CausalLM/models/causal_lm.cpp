@@ -1376,6 +1376,7 @@ void CausalLM::setupEarlySelectKV(unsigned int init_len) {
   // the official budget counts every new token, the prefill's one included
   const unsigned int max_new = static_cast<unsigned int>(NUM_TO_GENERATE) + 1;
   causallm::ESKRegistry &reg = causallm::eskRegistry();
+  reg.acquire(this);
   reg.reset(config, static_cast<unsigned int>(NUM_LAYERS),
             static_cast<unsigned int>(DIM),
             static_cast<unsigned int>(NUM_HEADS),
@@ -1707,6 +1708,15 @@ void CausalLM::run(const WSTR prompt, bool do_sample, const WSTR system_prompt,
   _input.clear();
 
   unsigned int init_len = init_input.size();
+  // Release the process-wide EarlySelectKV registry when this run ends,
+  // also by an exception, so that another model can run with it.
+  struct ESKRunGuard {
+    const void *model;
+    ~ESKRunGuard() {
+      if (model)
+        causallm::eskRegistry().release(model);
+    }
+  } esk_run_guard{esk_config_.empty() ? nullptr : this};
   if (!esk_config_.empty())
     setupEarlySelectKV(init_len);
   float *input_sample =

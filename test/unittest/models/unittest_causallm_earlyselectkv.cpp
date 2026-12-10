@@ -146,6 +146,21 @@ TEST(ESKAlgo, RejectsHugeKernel_n) {
   }
 }
 
+TEST(ESKAlgo, RegistryServesOneRunningModel_n) {
+  causallm::ESKRegistry reg;
+  ESKConfig config;
+  config.set("mode", "rocketkv");
+  const int first = 0, second = 0;
+  reg.acquire(&first);
+  reg.reset(config, 1, 8, 2, 1, 4, 1e-6f);
+  EXPECT_THROW(reg.acquire(&second), std::invalid_argument);
+  reg.release(&second); // not the owner: no effect
+  EXPECT_TRUE(reg.active);
+  reg.release(&first);
+  EXPECT_FALSE(reg.active);
+  EXPECT_NO_THROW(reg.acquire(&second));
+}
+
 TEST(ESKAlgo, RoundAndChunkSizeMatchPython) {
   EXPECT_EQ(causallm::eskRoundHalfEven(0.5), 0);
   EXPECT_EQ(causallm::eskRoundHalfEven(1.5), 2);
@@ -435,6 +450,10 @@ TEST(ESKAlgo, StateCompactsAndGathers) {
   ASSERT_TRUE(state.consumeProperty("earlyselectkv", cfg.serialize()));
   ASSERT_TRUE(state.consumeProperty("earlyselectkv_run", "0,40,7"));
   causallm::eskRegistry().reset(cfg, 1, 16, heads_q, heads_kv, D, 1e-6f);
+  // the process-wide registry must not stay active for the model tests
+  struct ClearRegistry {
+    ~ClearRegistry() { causallm::eskRegistry().clear(); }
+  } clear_registry;
 
   nntrainer::Tensor q(nntrainer::TensorDim(1, 1, n, heads_q * D), true);
   nntrainer::Tensor key(nntrainer::TensorDim(1, 1, cap, width,

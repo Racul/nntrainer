@@ -30,7 +30,6 @@
 #include <iterator>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -833,12 +832,13 @@ struct ESKFidelity {
 
 /**
  * @brief Model-wide EarlySelectKV state: the run configuration, the proxy
- * weights and slots of every layer, and timing / fidelity statistics.
+ * weights and slots of every layer, and timing / fidelity statistics. One
+ * process has one registry, so one model at a time may run with it.
  */
 struct ESKRegistry {
-  std::mutex mutex;
   ESKConfig config;
   bool active = false;
+  const void *owner = nullptr; /**< model whose run uses the registry */
   unsigned int hidden = 0, heads_q = 0, heads_kv = 0, head_dim = 0;
   float eps = 1e-6f;
   std::vector<ESKLayerEntry> layers;
@@ -870,6 +870,23 @@ struct ESKRegistry {
     layers.clear();
     fidelity.clear();
     lowrank_data.clear();
+  }
+
+  /** @brief Claim the registry for a run of `model`; another model may not
+   * claim it until that run releases it. */
+  void acquire(const void *model) {
+    if (active && owner != model)
+      throw std::invalid_argument(
+        "EarlySelectKV is already running in another model");
+    owner = model;
+  }
+
+  /** @brief End the run of `model`: drop its weights and proxies. */
+  void release(const void *model) {
+    if (owner != model)
+      return;
+    clear();
+    owner = nullptr;
   }
 
   /**
