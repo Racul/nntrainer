@@ -80,6 +80,9 @@ test_target = [
   # decision table is covered on every runner rather than only where OpenCL
   # and a device are available.
   ['unittest_residency_planner', []],
+  # Manager's input-lifespan rule (resolveInputLifespans) vs. the old
+  # type-name checks, and its wiring to real LayerNodes (inputLifespansFor).
+  ['unittest_nntrainer_manager_lifespan', []],
   ['unittest_nntrainer_lr_scheduler', []],
   ['unittest_nntrainer_save_with_dtype', []],
   ['unittest_safetensors_quantize', []],
@@ -136,7 +139,10 @@ if get_option('enable-profile')
 endif
 
 if host_machine.cpu_family() == 'aarch64'
-  test_target += [['unittest_nntrainer_kleidiai', []]]
+  # KleidiAI is built only with dotprod
+  if 'dotprod' in arm_features
+    test_target += [['unittest_nntrainer_kleidiai', []]]
+  endif
   test_target += [['unittest_nntrainer_ggml_arm', []]]
 endif
 

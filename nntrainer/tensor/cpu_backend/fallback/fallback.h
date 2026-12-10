@@ -22,6 +22,7 @@
 #include <limits>
 #include <stdexcept>
 #include <tensor_dim.h>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -173,6 +174,19 @@ void dequantize_row_q8_0(const void *x_raw, _FP16 *y, int64_t k);
 void compute_rotary_embedding_value(unsigned int dim, unsigned int half_,
                                     unsigned int w, _FP16 *in, _FP16 *out,
                                     float *cos_, float *sin_);
+/**
+ * @brief Rotate-half rotary embedding of fp16 rows by fp16 cos / sin rows
+ * @param[in] width row width (num_heads * dim)
+ * @param[in] dim head dimension
+ * @param[in] half_ dim / 2: element i of a head pairs with i + half_
+ * @param[in/out] inout _FP16* input, also the output when @p output is null
+ * @param[out] output _FP16* output, or nullptr to write @p inout
+ * @param[in] cos_ _FP16* cos of the half_ angles of this row's position
+ * @param[in] sin_ _FP16* sin of the half_ angles of this row's position
+ */
+void compute_rotary_emb_value(unsigned int width, unsigned int dim,
+                              unsigned int half_, _FP16 *inout, _FP16 *output,
+                              const _FP16 *cos_, const _FP16 *sin_);
 /**
  * @brief swiglu function : X = (Y / (1 + exp( -Y ))) * Z
  *
@@ -1004,6 +1018,16 @@ template <typename T = float>
 void gemm_q4_0(const unsigned int M, const unsigned int N, const unsigned int K,
                const T *A, const unsigned int lda, const void *B,
                const unsigned int ldb, T *C, const unsigned int ldc);
+
+/**
+ * @brief q4_0 GEMM against several weights : A (M,K) * Ws[i].T (Ns[i],K)
+ *
+ * The fallback has no batched kernel, so it simply walks the weights.
+ */
+void gemm_q4_0(const unsigned int M, std::vector<unsigned int> Ns,
+               const unsigned int K, const float *A, const unsigned int lda,
+               std::vector<void *> Bs, std::vector<unsigned int> ldbs,
+               std::vector<float *> Cs, std::vector<unsigned int> ldcs);
 /**
  * @brief q4_K GEMM : A (M,K) * W.T (N,K) = O (M,N)
  *
@@ -1279,6 +1303,38 @@ void compute_rotary_emb_value(unsigned int width, unsigned int dim,
 void rms_norm_wrt_width_fp32_intrinsic(const float *__restrict X,
                                        float *__restrict Y, size_t H, size_t W,
                                        float epsilon);
+/**
+ * @brief layer normalization w.r.t. width in H*W matrix input,
+ *        Y = (X - mean) / sqrt(var + epsilon) * gamma + beta per row
+ *
+ * @param X input
+ * @param gamma scale, W elements
+ * @param beta shift, W elements
+ * @param Y output, may alias X (in-place)
+ * @param H height of input matrix
+ * @param W width of input matrix
+ * @param epsilon epsilon added to the variance
+ */
+void layernorm_wrt_width_fp32(const float *X, const float *__restrict gamma,
+                              const float *__restrict beta, float *Y, size_t H,
+                              size_t W, float epsilon);
+#ifdef ENABLE_FP16
+/**
+ * @brief FP16 in / out layer normalization w.r.t. width, FP32 accumulation
+ *
+ * @param X input
+ * @param gamma scale, W elements
+ * @param beta shift, W elements
+ * @param Y output, may alias X (in-place)
+ * @param H height of input matrix
+ * @param W width of input matrix
+ * @param epsilon epsilon added to the variance
+ */
+void layernorm_wrt_width_fp16(const _FP16 *X, const _FP16 *__restrict gamma,
+                              const _FP16 *__restrict beta, _FP16 *Y, size_t H,
+                              size_t W, float epsilon);
+#endif
+
 /**
  * @brief rms normalization computation w.r.t. width in H*W matrix input
  *

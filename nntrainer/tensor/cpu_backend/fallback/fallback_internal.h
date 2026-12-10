@@ -16,6 +16,7 @@
 #ifdef __cplusplus
 
 #include <cfloat>
+#include <cmath>
 #include <cstdint>
 #include <limits.h>
 #include <limits>
@@ -398,6 +399,20 @@ void __fallback_compute_rotary_embedding_value(unsigned int dim,
                                                unsigned int w, _FP16 *in,
                                                _FP16 *out, float *cos_,
                                                float *sin_);
+/**
+ * @brief Rotate-half rotary embedding of fp16 rows by fp16 cos / sin rows
+ * @param[in] width row width (num_heads * dim)
+ * @param[in] dim head dimension
+ * @param[in] half_ dim / 2: element i of a head pairs with i + half_
+ * @param[in/out] inout _FP16* input, also the output when @p output is null
+ * @param[out] output _FP16* output, or nullptr to write @p inout
+ * @param[in] cos_ _FP16* cos of the half_ angles of this row's position
+ * @param[in] sin_ _FP16* sin of the half_ angles of this row's position
+ */
+void __fallback_compute_rotary_emb_value(unsigned int width, unsigned int dim,
+                                         unsigned int half_, _FP16 *inout,
+                                         _FP16 *output, const _FP16 *cos_,
+                                         const _FP16 *sin_);
 /**
  * @brief swiglu function : X = (Y / (1 + exp( -Y ))) * Z
  *
@@ -1219,6 +1234,74 @@ void __fallback_rms_norm_wrt_width_fp32_intrinsic(const float *__restrict X,
                                                   float *__restrict Y, size_t H,
                                                   size_t W, float epsilon);
 /**
+ * @brief scalar reference LayerNorm over H rows of W elements:
+ *        (x - mean) * rsqrt(var + eps) * gamma + beta, two-pass FP32 mean and
+ *        variance for any I/O dtype. Shared by the __fallback_ entry points and
+ *        the mixed-dtype CpuComputeOps::layer_norm path.
+ * @tparam T activation dtype
+ * @tparam G gamma / beta dtype, which need not equal T
+ * @param Y output, may alias X (in-place)
+ */
+template <typename T, typename G>
+inline void __fallback_layernorm_rows(const T *X, const G *gamma, const G *beta,
+                                      T *Y, size_t H, size_t W, float epsilon) {
+  for (size_t h = 0; h < H; ++h) {
+    const T *xr = X + h * W;
+    T *yr = Y + h * W;
+
+    float mean = 0.0f;
+    for (size_t k = 0; k < W; ++k)
+      mean += (float)xr[k];
+    mean /= (float)W;
+
+    float ssd = 0.0f;
+    for (size_t k = 0; k < W; ++k) {
+      const float d = (float)xr[k] - mean;
+      ssd += d * d;
+    }
+    const float inv = 1.0f / std::sqrt(ssd / (float)W + epsilon);
+
+    for (size_t k = 0; k < W; ++k)
+      yr[k] =
+        (T)((((float)xr[k] - mean) * inv) * (float)gamma[k] + (float)beta[k]);
+  }
+}
+
+/**
+ * @brief layer normalization w.r.t. width in H*W matrix input,
+ *        Y = (X - mean) / sqrt(var + epsilon) * gamma + beta per row
+ *
+ * @param X input
+ * @param gamma scale, W elements
+ * @param beta shift, W elements
+ * @param Y output, may alias X (in-place)
+ * @param H height of input matrix
+ * @param W width of input matrix
+ * @param epsilon epsilon added to the variance
+ */
+void __fallback_layernorm_wrt_width_fp32(const float *X,
+                                         const float *__restrict gamma,
+                                         const float *__restrict beta, float *Y,
+                                         size_t H, size_t W, float epsilon);
+#ifdef ENABLE_FP16
+/**
+ * @brief FP16 in / out layer normalization w.r.t. width, FP32 accumulation
+ *
+ * @param X input
+ * @param gamma scale, W elements
+ * @param beta shift, W elements
+ * @param Y output, may alias X (in-place)
+ * @param H height of input matrix
+ * @param W width of input matrix
+ * @param epsilon epsilon added to the variance
+ */
+void __fallback_layernorm_wrt_width_fp16(const _FP16 *X,
+                                         const _FP16 *__restrict gamma,
+                                         const _FP16 *__restrict beta, _FP16 *Y,
+                                         size_t H, size_t W, float epsilon);
+#endif
+
+/**
  * @brief rms normalization computation w.r.t. width in H*W matrix input
  *
  * @param X input
@@ -1525,120 +1608,6 @@ void __fallback_gemm_qai8dxp_qsi4cxp_packed(
   uint32_t idx_variant,
   float lower_bound = std::numeric_limits<float>::lowest(),
   float upper_bound = std::numeric_limits<float>::max());
-
-/**
- * matmul_clamp_f32_qsi8d32p_qsi4c32p
- * LHS : symmetric(s) signed int8(i8) with per-dimension block of 32(d32) quant
- * and pack(p)
- * RHS : symmetric(s) signed int4(i4) with per-channel block of 32(d32) quant
- * and pack(p)
- * @todo refactor this section according to matmul_clamp_f32_qai8dxp_qsi4cxp
- */
-
-/**
- * @brief qs4c32 quantization of (n*k) RHS matrix with block length 32.
- * qsi4c32p refers to quantized symmetric 4-bit quantization with block
- * length 32. Note that quantized weight is stored as unsigned int4.
- *
- * @param[in] n N length of the matrix
- * @param[in] k K length of the matrix (must be divisible by bl)
- * @param[in] bl block length (typically 32)
- * @param[in] rhs_f32 matrix data before quantization
- * @param[out] rhs_qs4c32 matrix data after quantization
- */
-void __fallback_quant_qs4c32_f32(size_t n, size_t k, size_t bl,
-                                 const float *rhs_f32, uint8_t *rhs_qs4c32);
-
-/**
- * @brief qs8d32 quantization of (m*k) LHS matrix with block size 32.
- * qsi8d32p refers to quantized symmetric 8-bit quantization with block size 32.
- * Note that qparams are embedded at the beginning of the output matrix.
- *
- * @param[in] m M length of the matrix
- * @param[in] k K length of the matrix (must be divisible by bl)
- * @param[in] bl block length (typically 32)
- * @param[in] lhs_f32 matrix data before quantization
- * @param[out] lhs_qs8c32 matrix data after quantization
- */
-void __fallback_quant_qs8d32_f32(size_t m, size_t k, size_t bl,
-                                 const float *lhs_f32, uint8_t *lhs_qs8c32);
-
-/**
- * @brief get size of memory to allocate for rhs weight packing from
- * qsu4c32s16s0 to qsi4c32p
- *
- * @warning currently NYI, use unpacked one instead
- *
- * @param[in] n N length of the matrix
- * @param[in] k K length of the matrix
- * @param[in] idx_variant idx of kernel variant
- * @param[in] transB true if NxK, else false
- * @return size_t size of memory to allocate
- */
-size_t __fallback_get_rhs_packed_size_qsi4c32pscalef16_qsu4c32s16s0(
-  size_t n, size_t k, uint32_t idx_variant, bool transB);
-
-/**
- * @brief rhs matrix packing for qsi4c32p format
- *
- * @warning currently NYI, use unpacked one instead
- *
- * @param[in] n N length of the matrix
- * @param[in] k K length of the matrix
- * @param[out] rhs_packed packed matrix data in qsi4c32p
- * @param[in] rhs matrix data in qs4c32
- * @param[in] rhs_scales_f32 unused parameter(qparams are already embedded)
- * @param[in] idx_variant idx of kernel variant
- * @param[in] transB true if NxK, else false
- */
-void __fallback_rhs_pack_qsi4c32pscalef16_qsu4c32s16s0(
-  size_t n, size_t k, void *rhs_packed, void *rhs, void *rhs_scales_f32,
-  uint32_t idx_variant, bool transB);
-
-/**
- * @brief GEMM of qai8d32 LHS and qs4c32 RHS
- *
- * @tparam T dataType of input activation and output matrices
- * @param[in] m M length of the matrix
- * @param[in] n N length of the matrix
- * @param[in] k K length of the matrix
- * @param[in] bl block length (typically 32)
- * @param[in] lhs_qa8d32 activation (unpacked)
- * @param[in] rhs_qs4c32 offline quantized weight (unpacked)
- * @param[out] dst_f32 output matrix
- * @param[in] scalar_min lower bound to clamp
- * @param[in] scalar_max upper bound to clamp
- */
-
-void __fallback_matmul_f32_qs8d32_qs4c32(size_t m, size_t n, size_t k,
-                                         size_t bl, const int8_t *lhs_qa8d32,
-                                         const uint8_t *rhs_qs4c32,
-                                         float *dst_f32, float scalar_min,
-                                         float scalar_max);
-
-/**
- * @brief run qs8d32p_qs4c32p GEMM with offline weight packing
- *
- * @warning currently NYI, use unpacked one instead
- *
- * @tparam T dataType of input activation and output matrices
- * @param[in] m M for (M, K) * (K, N) = (M, N) in noTrans GEMM
- * @param[in] n N for (M, K) * (K, N) = (M, N) in noTrans GEMM
- * @param[in] k K for (M, K) * (K, N) = (M, N) in noTrans GEMM
- * @param[in] lhs activation (not quantized)
- * @param[in] rhs_packed_qs4c32p quantized weight, packed already
- * @param[out] dst output data
- * @param[in] idx_variant idx of kernel variant
- * @param[in] transB true if NxK, else false (default = true)
- * @param[in] lower_bound clipping param
- * @param[in] upper_bound clipping param
- */
-template <typename T = float>
-void __fallback_gemm_qs8d32p_qs4c32p_packed(
-  size_t m, size_t n, size_t k, void *lhs, void *rhs_packed_qs4c32p, T *dst,
-  uint32_t idx_variant, bool transB = true,
-  T lower_bound = std::numeric_limits<T>::lowest(),
-  T upper_bound = std::numeric_limits<T>::max());
 
 } // namespace nntrainer
 #endif
