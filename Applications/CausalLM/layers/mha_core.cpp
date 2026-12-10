@@ -1291,27 +1291,6 @@ void MHACoreLayer::ensure_rope_flat_lut() {
 }
 #endif
 
-/**
- * @note In external KV cache mode (use_external_cache == true), this
- *       implements the inference forward pass using cache tensors supplied
- *       as input[3] (cache_key) and input[4] (cache_value). The host (e.g.
- *       KVCacheManager, bound by CausalLM::allocateAndBindKVCache) is
- *       responsible for owning these buffers and for calling setCacheIndex()
- *       before each step to set the write position. After this call
- *       cache_index is advanced by step_size (incremental_step_size when set,
- *       else input.height()).
- *
- *       In legacy 3/4-input mode (use_external_cache == false) training is
- *       NYI and incremental_forwarding() is the inference path.
- *
- *       Input layout for external cache mode:
- *         input[0] = Q   (B, 1, step_size, num_heads_Q  * head_dim)
- *         input[1] = K   (B, 1, step_size, num_heads_KV * head_dim)
- *         input[2] = V   (B, 1, step_size, num_heads_KV * head_dim)
- *         input[3] = cache_key   (B, 1, max_seq_len, num_heads_KV * head_dim)
- *         input[4] = cache_value (B, 1, max_seq_len, num_heads_KV * head_dim)
- */
-
 void MHACoreLayer::forwardCompactKV(nntrainer::RunLayerContext &context,
                                     unsigned int step, bool training) {
   auto &state = compact_kv_.cache;
@@ -1392,6 +1371,26 @@ void MHACoreLayer::forwardCompactKV(nntrainer::RunLayerContext &context,
   cache_index += step;
 }
 
+/**
+ * @note In external KV cache mode (use_external_cache == true), this
+ *       implements the inference forward pass using cache tensors supplied
+ *       as input[3] (cache_key) and input[4] (cache_value). The host (e.g.
+ *       KVCacheManager, bound by CausalLM::allocateAndBindKVCache) is
+ *       responsible for owning these buffers and for calling setCacheIndex()
+ *       before each step to set the write position. After this call
+ *       cache_index is advanced by step_size (incremental_step_size when set,
+ *       else input.height()).
+ *
+ *       In legacy 3/4-input mode (use_external_cache == false) training is
+ *       NYI and incremental_forwarding() is the inference path.
+ *
+ *       Input layout for external cache mode:
+ *         input[0] = Q   (B, 1, step_size, num_heads_Q  * head_dim)
+ *         input[1] = K   (B, 1, step_size, num_heads_KV * head_dim)
+ *         input[2] = V   (B, 1, step_size, num_heads_KV * head_dim)
+ *         input[3] = cache_key   (B, 1, max_seq_len, num_heads_KV * head_dim)
+ *         input[4] = cache_value (B, 1, max_seq_len, num_heads_KV * head_dim)
+ */
 void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
                               bool training) {
   if (compact_kv_.enabled()) {

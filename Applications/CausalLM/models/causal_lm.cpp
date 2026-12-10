@@ -405,9 +405,9 @@ void CausalLM::setupParameters(json &cfg, json &generation_cfg,
     if (!settings.is_object())
       throw std::invalid_argument("dropkv must be a JSON object");
     if (settings.value("enabled", false)) {
+      const auto keep_ratio = settings.value("keep_ratio", json(0.1)).dump();
       DropKVConfig method;
-      method.keep_ratio =
-        kvRatio(settings.value("keep_ratio", json(0.1)).dump());
+      method.keep_ratio = kvRatio(keep_ratio);
       method.window = kvUnsigned(settings.value("window", json(8)).dump());
       method.kernel = kvUnsigned(settings.value("kernel", json(11)).dump());
       method.pooling = settings.value("pooling", std::string("max"));
@@ -422,8 +422,7 @@ void CausalLM::setupParameters(json &cfg, json &generation_cfg,
           "DropKV requires Qwen3 FP32-FP32 CPU, batch one, fresh full "
           "prefill, bounded generation, no skip_prefill/int8/ring/cache file");
       compact_kv_properties_ = {
-        "dropkv_enabled=1",
-        "dropkv_keep_ratio=" + settings.value("keep_ratio", json(0.1)).dump(),
+        "dropkv_enabled=1", "dropkv_keep_ratio=" + keep_ratio,
         "dropkv_window=" + std::to_string(method.window),
         "dropkv_kernel=" + std::to_string(method.kernel),
         "dropkv_pooling=" + method.pooling};
