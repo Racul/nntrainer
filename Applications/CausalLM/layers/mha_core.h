@@ -534,7 +534,7 @@ private:
   float epsilon;            /** to avoid overflow */
   unsigned int cache_index; /** idx of kv cache */
   causallm::ESKState esk_;  /** Optional EarlySelectKV of this layer. */
-  std::vector<float> esk_route_q_, esk_in_q_, esk_mid_q_; /** rotated proxies */
+  std::vector<float> esk_route_q_; /** rotated proxy query */
 
   /**
    * @brief Honor the LayerImpl `skip_prefill` property. Gemma4 KV-shared

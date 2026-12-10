@@ -418,8 +418,6 @@ protected:
   bool SKIP_PREFILL;
   /** @brief Configure every layer for an EarlySelectKV run of a prompt. */
   void setupEarlySelectKV(unsigned int init_len);
-  /** @brief Print the EarlySelectKV statistics of the finished run. */
-  void reportEarlySelectKV();
   std::string esk_config_;       /**< serialized EarlySelectKV settings */
   std::string esk_lowrank_file_; /**< EarlySelectKV low-rank proxy factors */
   /**

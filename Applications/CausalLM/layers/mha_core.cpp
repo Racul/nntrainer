@@ -559,11 +559,6 @@ static inline void compute_fp16vcache_transposed_int8(
 
 namespace causallm {
 
-ESKRegistry &eskRegistry() {
-  static ESKRegistry registry;
-  return registry;
-}
-
 /**
  * @brief Whether this pack asked for the prefill K rotation to be drained
  * (nntr_config.json "prefill_kv_drain", default false). Set once at model
@@ -1517,8 +1512,6 @@ void MHACoreLayer::esk_route_decode(nntrainer::Tensor &query_step,
                                     unsigned int &cache_from,
                                     unsigned int &cache_to) {
   const causallm::ESKConfig &cfg = esk_.config();
-  if (!cfg.routes())
-    return;
   causallm::ESKRegistry &reg = causallm::eskRegistry();
   const unsigned int layer = esk_.layer();
   const size_t width_q = num_heads_Q * head_dim;
@@ -1536,19 +1529,14 @@ void MHACoreLayer::esk_route_decode(nntrainer::Tensor &query_step,
     apply_rotary_emb_tensor_v2(t, t, head_dim, cache_index, true);
     return buf.data();
   };
-  const float *routing = nullptr, *fid_in = nullptr, *fid_mid = nullptr;
-  if (cfg.mode == causallm::ESKMode::RocketKV) {
+  const float *routing = nullptr;
+  if (cfg.mode == causallm::ESKMode::RocketKV)
     routing = real_q;
-  } else if (layer < reg.layers.size()) {
+  else if (layer < reg.layers.size())
     routing = rotate(reg.layers[layer].route, esk_route_q_);
-    if (cfg.fidelity) {
-      fid_in = rotate(reg.layers[layer].in, esk_in_q_);
-      fid_mid = rotate(reg.layers[layer].mid, esk_mid_q_);
-    }
-  }
-  const unsigned int count = esk_.routeDecode(
-    real_q, routing, fid_in, fid_mid, b_cached_key.getData<uint16_t>(),
-    b_cached_value.getData<uint16_t>(), cache_from);
+  const unsigned int count =
+    esk_.routeDecode(routing, b_cached_key.getData<uint16_t>(),
+                     b_cached_value.getData<uint16_t>(), cache_from);
   if (!count)
     return;
   ml::train::TensorDim dim = cached_key_dim;
@@ -3287,9 +3275,10 @@ void MHACoreLayer::one_batch_incremental_forwarding(
 
   /// @todo replace step_size into input height
   unsigned int step_size = to - from;
-  // Physical rows: identical to cache_index unless EarlySelectKV compacted
-  // the prompt rows.
-  unsigned int cache_from = static_cast<unsigned int>(cacheRow(cache_index));
+  // EarlySelectKV moves rows down by the removed count (never together with a
+  // ring, whose wrap the code below handles from the absolute position).
+  unsigned int cache_from =
+    cache_index - static_cast<unsigned int>(esk_.removed());
   unsigned int cache_to = cache_from + step_size;
 
   // NNTR_KVHASH: hash this layer's SVM K/V cache so two runs of
@@ -3662,7 +3651,8 @@ void MHACoreLayer::one_batch_incremental_forwarding(
 
   // [EarlySelectKV] decode: route over the page summary (real query, or the
   // proxy built from an earlier layer) and attend to the gathered rows only.
-  if (esk_.enabled() && step_size == 1)
+  // The prefill starts at 0, so a one-token prompt is not a decode step.
+  if (esk_.enabled() && step_size == 1 && cache_index > 0)
     esk_route_decode(query_step, b_cached_key, b_cached_value, cached_key_dim,
                      cache_from, cache_to);
 
