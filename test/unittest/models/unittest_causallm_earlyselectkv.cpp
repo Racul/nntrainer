@@ -552,10 +552,11 @@ std::string logValue(const std::string &log, const std::string &prefix,
  * 14-token prompt and 6 generated tokens (EOS banned), run through
  * CausalLM::run(). `prepare` may inspect the model before the run.
  */
-std::string runTinyQwen3(
-  const std::string &test_name, const causallm::json &extra_nntr,
-  std::string *log = nullptr, TinyQwen3CausalLM **keep = nullptr,
-  const std::function<void(TinyQwen3CausalLM &)> &prepare = nullptr) {
+std::string
+runTinyQwen3(const std::string &test_name, const causallm::json &extra_nntr,
+             std::string *log = nullptr, TinyQwen3CausalLM **keep = nullptr,
+             const std::function<void(TinyQwen3CausalLM &)> &prepare = nullptr,
+             const std::string &prompt = kTinyPrompt) {
   static std::vector<std::unique_ptr<TinyQwen3CausalLM>> alive;
   const auto files = causallm_test::makeTinyCausalLMFiles(
     "ESKModelTest", test_name, "Qwen3_FP32");
@@ -607,7 +608,7 @@ std::string runTinyQwen3(
     prepare(*model);
   {
     ClogCapture capture;
-    model->runPrompt(kTinyPrompt);
+    model->runPrompt(prompt);
     if (log)
       *log = capture.str();
   }
@@ -779,6 +780,23 @@ TEST(ESKModelTest, AnchorsRouteAndTapsOnlyWithEs) {
   ASSERT_NE(es, nullptr);
   EXPECT_EQ(countTaps(*es), 6u); // in + mid per block
   // mix with T = 1: target 1 reads mid, target 2 reads in (proxy count)
+}
+
+/**
+ * @brief A one-token prompt is a prefill, not a decode step: it must not be
+ * routed before the summary exists.
+ */
+TEST(ESKModelTest, OneTokenPromptGenerates) {
+  for (const auto &settings : {tinyRocket(), tinyEs()}) {
+    std::string log, text;
+    EXPECT_NO_THROW(text =
+                      runTinyQwen3("OneToken", {{"earlyselectkv", settings}},
+                                   &log, nullptr, nullptr, "hello"))
+      << settings.dump() << "\n"
+      << log;
+    EXPECT_FALSE(text.empty()) << settings.dump();
+    EXPECT_NE(log.find(" prompt=1 "), std::string::npos) << log;
+  }
 }
 
 /**

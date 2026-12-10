@@ -3663,7 +3663,8 @@ void MHACoreLayer::one_batch_incremental_forwarding(
 
   // [EarlySelectKV] decode: route over the page summary (real query, or the
   // proxy built from an earlier layer) and attend to the gathered rows only.
-  if (esk_.enabled() && step_size == 1)
+  // The prefill starts at 0, so a one-token prompt is not a decode step.
+  if (esk_.enabled() && step_size == 1 && cache_index > 0)
     esk_route_decode(query_step, b_cached_key, b_cached_value, cached_key_dim,
                      cache_from, cache_to);
 
