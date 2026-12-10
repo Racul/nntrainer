@@ -559,11 +559,6 @@ static inline void compute_fp16vcache_transposed_int8(
 
 namespace causallm {
 
-ESKRegistry &eskRegistry() {
-  static ESKRegistry registry;
-  return registry;
-}
-
 /**
  * @brief Whether this pack asked for the prefill K rotation to be drained
  * (nntr_config.json "prefill_kv_drain", default false). Set once at model
