@@ -125,6 +125,41 @@ std::vector<causallm::ChatMessage> messages = {
 std::string formatted = tmpl.apply(messages);
 ```
 
+## KV cache compression (CPU)
+
+Optional methods that shrink the KV cache of a run. Each is off unless it is
+configured in `nntr_config.json`.
+
+### R-KV
+
+R-KV (Cai et al., NeurIPS 2025, arXiv:2505.24133) keeps a budget of `B` rows
+per KV head. After the prefill, and at every decode position divisible by
+`buffer`, it scores the rows by `lambda * importance - (1 - lambda) *
+redundancy` (importance: attention of the last `window` queries; redundancy:
+cosine similarity between keys), keeps the top rows and the last `window`
+rows, and moves them to the front of the cache. On Linux the pages of the
+freed rows are returned to the system. It needs a Qwen3 `FP32-FP32` model on
+the CPU engine with batch 1 and a fresh full prefill; KV cache files,
+`skip_prefill` and chunked prefill are rejected.
+
+```json
+"rkv": { "ratio": 0.9 }
+```
+
+Exactly one of `ratio` and `budget` enables it.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `ratio` | – | Compression ratio in [0, 1): `B = max(window + 1, prompt * (1 - ratio))`; `0` keeps every row and only releases pages |
+| `budget` | – | Fixed `B` instead of `ratio`; must exceed `window` |
+| `window` | `8` | Observation queries; the last `window` rows are always kept |
+| `buffer` | `128` | Decode positions between re-compressions |
+| `kernel` | `7` | Odd max-pool size over the importance scores |
+| `threshold` | `0.5` | Cosine similarity above which two keys are similar |
+| `retain` | `1` | Newest similar keys that are not counted as redundant |
+| `lambda` | `0.1` | Importance weight, in [0, 1] |
+| `decode_compress` | `true` | `false` compresses after the prefill only |
+
 ## How to run
 
 ### 1. Prepare Model Files
