@@ -42,6 +42,7 @@
 #include <util_simd.h>
 
 #include "dropkv.h"
+#include "manifoldkv.h"
 
 #include <map>
 #include <string>
@@ -503,9 +504,12 @@ public:
   inline static const std::string type = "mha_core";
 
 private:
-  DropKVState compact_kv_;
-  void forwardCompactKV(nntrainer::RunLayerContext &context, unsigned int step,
-                        bool training);
+  DropKVState dropkv_;
+  ManifoldKVState manifoldkv_;
+  /** @brief Attention over the compact cache of method (DropKV/ManifoldKV). */
+  template <typename Method>
+  void forwardCompactKV(Method &method, nntrainer::RunLayerContext &context,
+                        unsigned int step, bool training);
 
   std::tuple<
     nntrainer::props::NumHeads, props::NumHeads_KV,

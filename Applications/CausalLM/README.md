@@ -131,7 +131,7 @@ Optional methods that shrink the KV cache of a run. Each is off unless its
 object in `nntr_config.json` sets `"enabled": true`. They need a Qwen3
 `FP32-FP32` model on the CPU engine with batch 1, a fresh full prefill and a
 bounded `num_to_generate`; KV cache files, `skip_prefill`, `NNTR_KV_INT8` and
-the KV window ring are rejected.
+the KV window ring are rejected. Only one method can be enabled at a time.
 
 ### DropKV
 
@@ -152,6 +152,21 @@ reserve; decode does not compress again.
 | `window` | `8` | Observation queries; the last `window` prompt tokens are always kept |
 | `kernel` | `11` | Odd 1D pooling size over token scores (at most 65535) |
 | `pooling` | `max` | `max` (paper) or `avg` (reference code) |
+
+### ManifoldKV
+
+ManifoldKV (arXiv:2602.08343) scores every prompt key of each KV head by its
+Euclidean distance from the mean key and keeps the farthest keys after the
+prefill, in the same compact cache as DropKV. Decode does not compress again.
+
+```json
+"manifoldkv": { "enabled": true, "keep_ratio": 0.8, "centroid_window": 0 }
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `keep_ratio` | `0.8` | Kept fraction of the prompt, in (0, 1]; at least one row |
+| `centroid_window` | `0` | Tokens per local centroid; `0` uses one centroid for the whole prompt |
 
 ## How to run
 

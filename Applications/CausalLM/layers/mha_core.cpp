@@ -1243,12 +1243,14 @@ void MHACoreLayer::ensure_rope_flat_lut() {
 }
 #endif
 
-void MHACoreLayer::forwardCompactKV(nntrainer::RunLayerContext &context,
+template <typename Method>
+void MHACoreLayer::forwardCompactKV(Method &method,
+                                    nntrainer::RunLayerContext &context,
                                     unsigned int step, bool training) {
-  auto &state = compact_kv_.cache;
+  auto &state = method.cache;
   const auto max_step =
     std::get<nntrainer::props::MaxTimestep>(mha_core_props).get();
-  const auto max_new = compact_kv_.max_new;
+  const auto max_new = method.max_new;
   // Same engine rule as causallm_engine(), which the model-level check uses:
   // with OpenCL an unset NNTR_ENGINE means gpu, without it only cuda leaves
   // the CPU.
@@ -1326,8 +1328,7 @@ void MHACoreLayer::forwardCompactKV(nntrainer::RunLayerContext &context,
                                   num_heads_KV, group, head_dim,
                                   state.live + 1);
   }
-  compact_kv_.afterAttention(q, num_heads_Q, num_heads_KV, head_dim, step,
-                             max_new);
+  method.afterAttention(q, num_heads_Q, num_heads_KV, head_dim, step, max_new);
   cache_index += step;
 }
 
@@ -1353,11 +1354,17 @@ void MHACoreLayer::forwardCompactKV(nntrainer::RunLayerContext &context,
  */
 void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
                               bool training) {
-  if (compact_kv_.enabled()) {
-    forwardCompactKV(context,
-                     incremental_step_size ? incremental_step_size
-                                           : context.getInput(0).height(),
-                     training);
+  if (dropkv_.enabled() || manifoldkv_.enabled()) {
+    if (dropkv_.enabled() && manifoldkv_.enabled())
+      throw std::invalid_argument(
+        "DropKV and ManifoldKV cannot be enabled together");
+    const unsigned int step = incremental_step_size
+                                ? incremental_step_size
+                                : context.getInput(0).height();
+    if (dropkv_.enabled())
+      forwardCompactKV(dropkv_, context, step, training);
+    else
+      forwardCompactKV(manifoldkv_, context, step, training);
     return;
   }
   if (!use_external_cache) {
@@ -1537,7 +1544,7 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
 void MHACoreLayer::incremental_forwarding(nntrainer::RunLayerContext &context,
                                           unsigned int _from, unsigned int _to,
                                           bool training) {
-  if (compact_kv_.enabled() && _to <= _from)
+  if ((dropkv_.enabled() || manifoldkv_.enabled()) && _to <= _from)
     throw std::invalid_argument("Compressed KV requires a positive step");
   // External KV cache path: from/to are interpreted as the absolute write
   // position; route through forwarding() which reads cache_key/cache_value
@@ -6159,7 +6166,8 @@ void MHACoreLayer::setProperty(const std::vector<std::string> &values) {
     if (nntrainer::getKeyValue(value, key, parsed_value) == ML_ERROR_NONE &&
         key == "cache_index") {
       setCacheIndex(static_cast<unsigned int>(std::stoul(parsed_value)));
-    } else if (compact_kv_.consumeProperty(key, parsed_value)) {
+    } else if (dropkv_.consumeProperty(key, parsed_value) ||
+               manifoldkv_.consumeProperty(key, parsed_value)) {
       // Method state is owned by this layer, not process-global.
     } else {
       props.push_back(value);

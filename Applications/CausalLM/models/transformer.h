@@ -594,6 +594,8 @@ protected:
   /** Compression settings fixed before graph construction. Empty is baseline.
    */
   std::vector<std::string> compact_kv_properties_;
+  /** Property prefix of the enabled method ("dropkv_" or "manifoldkv_"). */
+  std::string compact_kv_prefix_;
 
   /**
    * @brief Setup the parameters for the Transformer model

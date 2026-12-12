@@ -400,33 +400,64 @@ void CausalLM::setupParameters(json &cfg, json &generation_cfg,
   rng.seed(SAMPLING_SEED);
   global_token_len = 0;
   compact_kv_properties_.clear();
-  if (nntr_cfg.contains("dropkv")) {
-    const auto &settings = nntr_cfg.at("dropkv");
+  compact_kv_prefix_.clear();
+  // Settings object of a compressed-KV method, or null when it is disabled.
+  auto enabled_method = [&](const char *key) -> const json * {
+    if (!nntr_cfg.contains(key))
+      return nullptr;
+    const auto &settings = nntr_cfg.at(key);
     if (!settings.is_object())
-      throw std::invalid_argument("dropkv must be a JSON object");
-    if (settings.value("enabled", false)) {
-      const auto keep_ratio = settings.value("keep_ratio", json(0.1)).dump();
-      DropKVConfig method;
-      method.keep_ratio = kvRatio(keep_ratio);
-      method.window = kvUnsigned(settings.value("window", json(8)).dump());
-      method.kernel = kvUnsigned(settings.value("kernel", json(11)).dump());
-      method.pooling = settings.value("pooling", std::string("max"));
-      method.validate();
-      if (cfg.value("model_type", std::string()) != "qwen3" ||
-          MODEL_TENSOR_TYPE != "FP32-FP32" || BATCH_SIZE != 1 ||
-          causallm_engine() != "cpu" || SKIP_PREFILL || USE_KVCACHE ||
-          NUM_TO_GENERATE <= 0 || !IS_CAUSAL || SLIDING_WINDOW != UINT_MAX ||
-          std::getenv("NNTR_KV_INT8") || prefillDriveChunk() != 0 ||
-          nntr_env_on("NNTR_KV_WINDOW_RING"))
-        throw std::invalid_argument(
-          "DropKV requires Qwen3 FP32-FP32 CPU, batch one, fresh full "
-          "prefill, bounded generation, no skip_prefill/int8/ring/cache file");
-      compact_kv_properties_ = {
-        "dropkv_enabled=1", "dropkv_keep_ratio=" + keep_ratio,
-        "dropkv_window=" + std::to_string(method.window),
-        "dropkv_kernel=" + std::to_string(method.kernel),
-        "dropkv_pooling=" + method.pooling};
-    }
+      throw std::invalid_argument(std::string(key) + " must be a JSON object");
+    return settings.value("enabled", false) ? &settings : nullptr;
+  };
+  const json *dropkv = enabled_method("dropkv");
+  const json *manifoldkv = enabled_method("manifoldkv");
+  if (dropkv && manifoldkv)
+    throw std::invalid_argument(
+      "DropKV and ManifoldKV cannot be enabled together");
+  std::vector<std::string> properties;
+  std::string method_name;
+  if (dropkv) {
+    const auto &settings = *dropkv;
+    const auto keep_ratio = settings.value("keep_ratio", json(0.1)).dump();
+    DropKVConfig method;
+    method.keep_ratio = kvRatio(keep_ratio);
+    method.window = kvUnsigned(settings.value("window", json(8)).dump());
+    method.kernel = kvUnsigned(settings.value("kernel", json(11)).dump());
+    method.pooling = settings.value("pooling", std::string("max"));
+    method.validate();
+    method_name = "DropKV";
+    compact_kv_prefix_ = "dropkv_";
+    properties = {"dropkv_enabled=1", "dropkv_keep_ratio=" + keep_ratio,
+                  "dropkv_window=" + std::to_string(method.window),
+                  "dropkv_kernel=" + std::to_string(method.kernel),
+                  "dropkv_pooling=" + method.pooling};
+  } else if (manifoldkv) {
+    const auto &settings = *manifoldkv;
+    const auto keep_ratio = settings.value("keep_ratio", json(0.8)).dump();
+    ManifoldKVConfig method;
+    method.keep_ratio = kvRatio(keep_ratio);
+    method.centroid_window =
+      kvUnsigned(settings.value("centroid_window", json(0)).dump());
+    method.validate();
+    method_name = "ManifoldKV";
+    compact_kv_prefix_ = "manifoldkv_";
+    properties = {"manifoldkv_enabled=1", "manifoldkv_keep_ratio=" + keep_ratio,
+                  "manifoldkv_centroid_window=" +
+                    std::to_string(method.centroid_window)};
+  }
+  if (!properties.empty()) {
+    if (cfg.value("model_type", std::string()) != "qwen3" ||
+        MODEL_TENSOR_TYPE != "FP32-FP32" || BATCH_SIZE != 1 ||
+        causallm_engine() != "cpu" || SKIP_PREFILL || USE_KVCACHE ||
+        NUM_TO_GENERATE <= 0 || !IS_CAUSAL || SLIDING_WINDOW != UINT_MAX ||
+        std::getenv("NNTR_KV_INT8") || prefillDriveChunk() != 0 ||
+        nntr_env_on("NNTR_KV_WINDOW_RING"))
+      throw std::invalid_argument(
+        method_name +
+        " requires Qwen3 FP32-FP32 CPU, batch one, fresh full "
+        "prefill, bounded generation, no skip_prefill/int8/ring/cache file");
+    compact_kv_properties_ = std::move(properties);
   }
 }
 
@@ -1581,8 +1612,9 @@ void CausalLM::run(const WSTR prompt, bool do_sample, const WSTR system_prompt,
           // The reserve is per run: setNumToGenerate() may change it after
           // the graph was built.
           layer.setProperty(
-            {"dropkv_max_new_tokens=" + std::to_string(reserved_for_generation),
-             "dropkv_prompt_length=" + std::to_string(init_len)});
+            {compact_kv_prefix_ +
+               "max_new_tokens=" + std::to_string(reserved_for_generation),
+             compact_kv_prefix_ + "prompt_length=" + std::to_string(init_len)});
           ++count;
         }
       },
