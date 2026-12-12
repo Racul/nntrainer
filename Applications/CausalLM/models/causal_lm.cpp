@@ -405,9 +405,9 @@ void CausalLM::setupParameters(json &cfg, json &generation_cfg,
     if (!settings.is_object())
       throw std::invalid_argument("manifoldkv must be a JSON object");
     if (settings.value("enabled", false)) {
+      const auto keep_ratio = settings.value("keep_ratio", json(0.8)).dump();
       ManifoldKVConfig method;
-      method.keep_ratio =
-        kvRatio(settings.value("keep_ratio", json(0.8)).dump());
+      method.keep_ratio = kvRatio(keep_ratio);
       method.centroid_window =
         kvUnsigned(settings.value("centroid_window", json(0)).dump());
       method.validate();
@@ -421,9 +421,7 @@ void CausalLM::setupParameters(json &cfg, json &generation_cfg,
           "ManifoldKV requires Qwen3 FP32-FP32 CPU, batch one, fresh full "
           "prefill, bounded generation, no skip_prefill/int8/ring/cache file");
       compact_kv_properties_ = {
-        "manifoldkv_enabled=1",
-        "manifoldkv_keep_ratio=" +
-          settings.value("keep_ratio", json(0.8)).dump(),
+        "manifoldkv_enabled=1", "manifoldkv_keep_ratio=" + keep_ratio,
         "manifoldkv_centroid_window=" + std::to_string(method.centroid_window)};
     }
   }
@@ -1567,16 +1565,22 @@ void CausalLM::run(const WSTR prompt, bool do_sample, const WSTR system_prompt,
   unsigned int init_len = init_input.size();
   if (!compact_kv_properties_.empty()) {
     if (!init_len || performance_metrics.prompt_truncated_tokens ||
+        unlimited_generation ||
         static_cast<uint64_t>(init_len) + reserved_for_generation >
           std::min<uint64_t>(MAX_SEQ_LEN, MAX_POSITION_EMBEDDINGS))
       throw std::invalid_argument(
-        "Compressed KV prompt exceeds the full-prefill plane or logical limit");
+        "Compressed KV requires bounded generation and a prompt within the "
+        "full-prefill plane and logical limit");
     unsigned int count = 0;
     model->forEachLayer(
       [&](ml::train::Layer &layer, nntrainer::RunLayerContext &, void *) {
         if (layer.getType() == MHACoreLayer::type) {
+          // The reserve is per run: setNumToGenerate() may change it after
+          // the graph was built.
           layer.setProperty(
-            {"manifoldkv_prompt_length=" + std::to_string(init_len)});
+            {"manifoldkv_max_new_tokens=" +
+               std::to_string(reserved_for_generation),
+             "manifoldkv_prompt_length=" + std::to_string(init_len)});
           ++count;
         }
       },

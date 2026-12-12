@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * @file compact_kv.h
+ * @date 22 October 2026
  * @brief Layer-owned, physically compact half-precision KV storage.
+ * @author jm020827 <jmsmlove02@snu.ac.kr>
+ * @bug No known bugs except for NYI items
  */
 #ifndef __CAUSALLM_COMPACT_KV_H__
 #define __CAUSALLM_COMPACT_KV_H__
@@ -162,14 +165,6 @@ public:
         std::memcpy(vo + dst, vp + src, dim * sizeof(uint16_t));
       }
     live = static_cast<unsigned int>(keep);
-  }
-
-  void reserve(unsigned int heads, unsigned int dim, unsigned int capacity) {
-    std::vector<std::vector<unsigned int>> ids(heads,
-                                               std::vector<unsigned int>(live));
-    for (auto &head_ids : ids)
-      std::iota(head_ids.begin(), head_ids.end(), 0u);
-    compact(ids, dim, capacity);
   }
 
   size_t bytes() const {

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * @file manifoldkv.h
+ * @date 22 October 2026
  * @brief ManifoldKV Algorithms 1/2, arXiv:2602.08343v1.
+ * @author jm020827 <jmsmlove02@snu.ac.kr>
+ * @bug No known bugs except for NYI items
  */
 #ifndef __CAUSALLM_MANIFOLDKV_H__
 #define __CAUSALLM_MANIFOLDKV_H__
@@ -10,7 +13,7 @@
 
 namespace causallm {
 struct ManifoldKVConfig {
-  double keep_ratio = 1.0;
+  double keep_ratio = 0.8;
   unsigned int centroid_window = 0;
   void validate() const {
     if (!std::isfinite(keep_ratio) || keep_ratio <= 0 || keep_ratio > 1)
@@ -23,6 +26,7 @@ public:
   ManifoldKVConfig config;
   CompactKVCache cache;
   bool active = false;
+  unsigned int max_new = 0; ///< generation reserve of the current run
   bool enabled() const { return active; }
 
   bool consumeProperty(const std::string &key, const std::string &value) {
@@ -36,6 +40,8 @@ public:
       config.centroid_window = kvUnsigned(value);
     else if (key == "manifoldkv_layer")
       cache.layer = kvUnsigned(value);
+    else if (key == "manifoldkv_max_new_tokens")
+      max_new = kvUnsigned(value);
     else if (key == "manifoldkv_prompt_length") {
       config.validate();
       cache.reset(kvUnsigned(value));
@@ -87,9 +93,11 @@ public:
         ids[h] = kvTop(scores(k, cache.live, d, config.centroid_window), keep);
       }
       cache.compact(ids, d, keep + max_new);
-      std::clog << "[ManifoldKV layer=" << cache.layer
-                << "] prompt=" << cache.prompt << " retained=" << cache.live
-                << " allocated_kv_bytes=" << cache.bytes() << std::endl;
+      // One line per prefill: every layer keeps the same number of rows.
+      if (cache.layer == 0)
+        std::clog << "[ManifoldKV layer=" << cache.layer
+                  << "] prompt=" << cache.prompt << " retained=" << cache.live
+                  << " allocated_kv_bytes=" << cache.bytes() << std::endl;
     }
     cache.next += step;
   }
