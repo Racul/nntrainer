@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * @file dropkv.h
+ * @date 22 October 2026
  * @brief DropKV CPU reference scorer, arXiv:2610.22130v1.
+ * @author jm020827 <jmsmlove02@snu.ac.kr>
+ * @bug No known bugs except for NYI items
  */
 #ifndef __CAUSALLM_DROPKV_H__
 #define __CAUSALLM_DROPKV_H__
@@ -28,6 +31,7 @@ public:
   DropKVConfig config;
   CompactKVCache cache;
   bool active = false;
+  unsigned int max_new = 0; ///< generation reserve of the current run
   bool enabled() const { return active; }
   bool consumeProperty(const std::string &key, const std::string &value) {
     if (key.compare(0, 7, "dropkv_") != 0)
@@ -44,6 +48,8 @@ public:
       config.kernel = kvUnsigned(value);
     else if (key == "dropkv_layer")
       cache.layer = kvUnsigned(value);
+    else if (key == "dropkv_max_new_tokens")
+      max_new = kvUnsigned(value);
     else if (key == "dropkv_prompt_length") {
       config.validate();
       cache.reset(kvUnsigned(value));
@@ -164,11 +170,13 @@ public:
         ids[h] = kvTop(s, keep);
       }
       cache.compact(ids, d, keep + max_new);
-      std::clog << "[DropKV layer=" << cache.layer
-                << "] prompt=" << cache.prompt << " retained=" << cache.live
-                << " window=" << w
-                << " gqa=post_score_mean pool=" << config.pooling
-                << " allocated_kv_bytes=" << cache.bytes() << std::endl;
+      // One line per prefill: every layer keeps the same number of rows.
+      if (cache.layer == 0)
+        std::clog << "[DropKV layer=" << cache.layer
+                  << "] prompt=" << cache.prompt << " retained=" << cache.live
+                  << " window=" << w
+                  << " gqa=post_score_mean pool=" << config.pooling
+                  << " allocated_kv_bytes=" << cache.bytes() << std::endl;
     }
     cache.next += step;
   }
