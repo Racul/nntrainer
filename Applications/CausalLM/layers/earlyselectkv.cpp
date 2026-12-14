@@ -445,6 +445,26 @@ bool ESKState::consumeProperty(const std::string &key,
   return true;
 }
 
+const float *eskFloatRows(const nntrainer::Tensor &t, unsigned int first,
+                          unsigned int rows, std::vector<float> &buf) {
+  const size_t width = t.width();
+  if (t.batch() != 1 || t.channel() != 1 || first + rows > t.height())
+    throw std::invalid_argument("EarlySelectKV query rows out of range");
+  const size_t offset = static_cast<size_t>(first) * width;
+  const nntrainer::Tdatatype type = t.getDataType();
+  if (type == nntrainer::Tdatatype::FP32)
+    return t.getData<float>() + offset;
+  bool half = type == nntrainer::Tdatatype::UINT16;
+#ifdef ENABLE_FP16
+  half = half || type == nntrainer::Tdatatype::FP16;
+#endif
+  if (!half)
+    throw std::invalid_argument("EarlySelectKV needs FP32 or 16-bit queries");
+  buf.resize(static_cast<size_t>(rows) * width);
+  eskHalfToFloat(t.getData<uint16_t>() + offset, buf.data(), buf.size());
+  return buf.data();
+}
+
 void ESKState::afterPrefill(const nntrainer::Tensor &rotated_q,
                             nntrainer::Tensor &key, nntrainer::Tensor &value,
                             unsigned int heads_q, unsigned int heads_kv,
@@ -465,8 +485,8 @@ void ESKState::afterPrefill(const nntrainer::Tensor &rotated_q,
   if (n > active && w > 0) {
     std::vector<float> keys(n * width);
     eskHalfToFloat(k, keys.data(), keys.size());
-    const float *q = rotated_q.getData<float>() +
-                     static_cast<size_t>(n - w) * heads_q * head_dim;
+    std::vector<float> q_buf;
+    const float *q = eskFloatRows(rotated_q, n - w, w, q_buf);
     const auto scores =
       eskStage1Scores(q, keys.data(), n, w, heads_q, heads_kv, head_dim);
     keep_ = eskStage1Keep(scores, heads_kv, n, w, config_.kernel, active);

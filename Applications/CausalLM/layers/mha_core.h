@@ -535,6 +535,8 @@ private:
   unsigned int cache_index; /** idx of kv cache */
   causallm::ESKState esk_;  /** Optional RocketKV of this layer. */
 
+  std::vector<float> esk_q_buf_; /** FP32 copy of an FP16 decode query. */
+
   /**
    * @brief Honor the LayerImpl `skip_prefill` property. Gemma4 KV-shared
    *        layers (the last num_kv_shared_layers) reuse an earlier layer's

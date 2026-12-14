@@ -109,6 +109,14 @@ WIN_EXPORT ESKBudgets eskBudgets(unsigned int prompt_len, unsigned int max_new,
 
 inline float eskLoad(float v) { return v; }
 inline float eskLoad(uint16_t h) { return nntrainer::compute_fp16_to_fp32(h); }
+
+/**
+ * @brief Rows [first, first + rows) of an FP32 or 16-bit (FP16 bits) tensor as
+ * FP32: the tensor's own data, or a converted copy in buf.
+ */
+WIN_EXPORT const float *eskFloatRows(const nntrainer::Tensor &t,
+                                     unsigned int first, unsigned int rows,
+                                     std::vector<float> &buf);
 inline void eskStore(float &dst, float v) { dst = v; }
 inline void eskStore(uint16_t &dst, float v) {
   dst = nntrainer::compute_fp32_to_fp16(v);
@@ -278,7 +286,8 @@ public:
   /**
    * @brief After the prefill's attention: Stage 1 (every layer), page release
    * and the Stage-2 summary.
-   * @param rotated_q prefill queries after RoPE [1, 1, n, Hq * D] (FP32)
+   * @param rotated_q prefill queries after RoPE [1, 1, n, Hq * D] (FP32 or
+   * FP16 bits)
    * @param key, value cache tensors [1, 1, capacity, Hkv * D] (FP16 bits)
    */
   void afterPrefill(const nntrainer::Tensor &rotated_q, nntrainer::Tensor &key,

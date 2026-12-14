@@ -540,6 +540,76 @@ causallm::json tinyRocket(causallm::json extra = causallm::json::object()) {
 } // namespace
 
 /**
+ * @brief The Android FP16 attention arm hands Stage 1 its queries as FP16
+ * bits: the keep must equal the FP32 reference built from the same
+ * FP16-rounded values, and FP32 queries are read in place.
+ */
+TEST(ESKAlgo, Stage1ReadsHalfQueries_p) {
+  constexpr unsigned int heads_q = 4, heads_kv = 2, D = 8, n = 40, cap = 48;
+  const unsigned int width = heads_kv * D;
+  ESKConfig cfg;
+  cfg.set("mode", "rocketkv");
+  cfg.set("token_budget", "12");
+  cfg.set("window", "4");
+  cfg.set("kernel", "3");
+  cfg.set("skip_layers", "0");
+  causallm::ESKState state;
+  ASSERT_TRUE(state.consumeProperty("earlyselectkv", cfg.serialize()));
+  ASSERT_TRUE(state.consumeProperty("earlyselectkv_run", "0,40,7"));
+
+  const auto qh = toHalf(randomValues(n * heads_q * D, 7));
+  nntrainer::Tensor q(nntrainer::TensorDim(1, 1, n, heads_q * D,
+                                           nntrainer::Tformat::NCHW,
+                                           nntrainer::Tdatatype::UINT16),
+                      true);
+  std::copy(qh.begin(), qh.end(), q.getData<uint16_t>());
+  nntrainer::Tensor key(nntrainer::TensorDim(1, 1, cap, width,
+                                             nntrainer::Tformat::NCHW,
+                                             nntrainer::Tdatatype::UINT16),
+                        true);
+  nntrainer::Tensor value(key.getDim(), true);
+  const auto kh = toHalf(randomValues(cap * width, 8));
+  const auto vh = toHalf(randomValues(cap * width, 9));
+  std::copy(kh.begin(), kh.end(), key.getData<uint16_t>());
+  std::copy(vh.begin(), vh.end(), value.getData<uint16_t>());
+
+  state.checkStep(0, n, cap, 1000);
+  state.afterPrefill(q, key, value, heads_q, heads_kv, D, 0, n);
+  const auto &b = state.budgets();
+  ASSERT_LT(b.kept, n);
+
+  std::vector<float> qf(qh.size()), keys(n * width);
+  for (size_t i = 0; i < qf.size(); ++i)
+    qf[i] = causallm::eskLoad(qh[i]);
+  for (size_t i = 0; i < keys.size(); ++i)
+    keys[i] = causallm::eskLoad(kh[i]);
+  const unsigned int w = 4;
+  const auto scores = causallm::eskStage1Scores(
+    qf.data() + (n - w) * heads_q * D, keys.data(), n, w, heads_q, heads_kv, D);
+  EXPECT_EQ(state.keep(),
+            causallm::eskStage1Keep(scores, heads_kv, n, w, 3, b.kept));
+
+  // FP32 rows are returned in place, without a copy
+  nntrainer::Tensor qf32(nntrainer::TensorDim(1, 1, n, heads_q * D), true);
+  std::vector<float> buf;
+  EXPECT_EQ(causallm::eskFloatRows(qf32, n - w, w, buf),
+            qf32.getData<float>() + (n - w) * heads_q * D);
+  EXPECT_TRUE(buf.empty());
+}
+
+/**
+ * @brief Query rows outside the tensor, or a batched tensor, are rejected.
+ */
+TEST(ESKAlgo, FloatRowsRejectsBadRows_n) {
+  std::vector<float> buf;
+  nntrainer::Tensor q(nntrainer::TensorDim(1, 1, 4, 8), true);
+  EXPECT_THROW(causallm::eskFloatRows(q, 3, 2, buf), std::invalid_argument);
+  nntrainer::Tensor batched(nntrainer::TensorDim(2, 1, 4, 8), true);
+  EXPECT_THROW(causallm::eskFloatRows(batched, 0, 1, buf),
+               std::invalid_argument);
+}
+
+/**
  * @brief A budget that covers the run generates what the unchanged path does.
  */
 TEST(ESKModelTest, CoveringBudgetMatchesBaseline) {
