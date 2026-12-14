@@ -1447,9 +1447,6 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
       host_io.add(output_step, /*read_only=*/false);
 #endif
 #if ENABLE_FP16 && defined(__ANDROID__)
-      if (esk_.enabled())
-        throw std::invalid_argument(
-          "EarlySelectKV does not support the FP16 Android attention arm");
       nntrainer::TensorDim Q_step_dim = query_step_dim;
       nntrainer::TensorDim K_step_dim = key_step_dim;
       nntrainer::TensorDim V_step_dim = value_step_dim;
@@ -1480,6 +1477,12 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
                                          cache_value_dim, cache_value_step_dim);
       }
       output_step.copyData(O_step);
+      // Q_step holds the rotated queries (RoPE is applied in place) as FP16;
+      // the prefill attention already read the full prompt.
+      esk_.afterPrefill(Q_step, cache_key, cache_value,
+                        static_cast<unsigned int>(num_heads_Q),
+                        static_cast<unsigned int>(num_heads_KV),
+                        static_cast<unsigned int>(head_dim), from, step_size);
 #else
       if (use_sink) {
         one_batch_incremental_forwarding(
@@ -1522,7 +1525,8 @@ void MHACoreLayer::esk_route_decode(nntrainer::Tensor &query_step,
   causallm::ESKRegistry &reg = causallm::eskRegistry();
   const unsigned int layer = esk_.layer();
   const size_t width_q = num_heads_Q * head_dim;
-  const float *real_q = query_step.getData<float>();
+  // FP32, or FP16 on the Android attention arm
+  const float *real_q = causallm::eskFloatRows(query_step, 0, 1, esk_q_buf_);
   // a proxy is valid for this position only; rotate it like the real query
   auto rotate = [&](const causallm::ESKProxySlot &slot,
                     std::vector<float> &buf) -> const float * {

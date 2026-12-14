@@ -315,6 +315,32 @@ inline ESKBudgets eskBudgets(unsigned int prompt_len, unsigned int max_new,
 
 inline float eskLoad(float v) { return v; }
 inline float eskLoad(uint16_t h) { return nntrainer::compute_fp16_to_fp32(h); }
+
+/**
+ * @brief Rows [first, first + rows) of an FP32 or 16-bit (FP16 bits) tensor as
+ * FP32: the tensor's own data, or a converted copy in buf.
+ */
+inline const float *eskFloatRows(const nntrainer::Tensor &t, unsigned int first,
+                                 unsigned int rows, std::vector<float> &buf) {
+  const size_t width = t.width();
+  if (t.batch() != 1 || t.channel() != 1 || first + rows > t.height())
+    throw std::invalid_argument("EarlySelectKV query rows out of range");
+  const size_t offset = static_cast<size_t>(first) * width;
+  const nntrainer::Tdatatype type = t.getDataType();
+  if (type == nntrainer::Tdatatype::FP32)
+    return t.getData<float>() + offset;
+  bool half = type == nntrainer::Tdatatype::UINT16;
+#ifdef ENABLE_FP16
+  half = half || type == nntrainer::Tdatatype::FP16;
+#endif
+  if (!half)
+    throw std::invalid_argument("EarlySelectKV needs FP32 or 16-bit queries");
+  buf.resize(static_cast<size_t>(rows) * width);
+  const uint16_t *src = t.getData<uint16_t>() + offset;
+  for (size_t i = 0; i < buf.size(); ++i)
+    buf[i] = eskLoad(src[i]);
+  return buf.data();
+}
 inline void eskStore(float &dst, float v) { dst = v; }
 inline void eskStore(uint16_t &dst, float v) {
   dst = nntrainer::compute_fp32_to_fp16(v);
@@ -1013,7 +1039,8 @@ public:
   /**
    * @brief After the prefill's attention: Stage 1 (every layer), page release
    * and the Stage-2 summary.
-   * @param rotated_q prefill queries after RoPE [1, 1, n, Hq * D] (FP32)
+   * @param rotated_q prefill queries after RoPE [1, 1, n, Hq * D] (FP32 or
+   * FP16 bits)
    * @param key, value cache tensors [1, 1, capacity, Hkv * D] (FP16 bits)
    */
   void afterPrefill(const nntrainer::Tensor &rotated_q, nntrainer::Tensor &key,
@@ -1037,8 +1064,8 @@ public:
       if (n > active && w > 0) {
         std::vector<float> keys(n * width);
         eskHalfToFloat(k, keys.data(), keys.size());
-        const float *q = rotated_q.getData<float>() +
-                         static_cast<size_t>(n - w) * heads_q * head_dim;
+        std::vector<float> q_buf;
+        const float *q = eskFloatRows(rotated_q, n - w, w, q_buf);
         const auto scores =
           eskStage1Scores(q, keys.data(), n, w, heads_q, heads_kv, head_dim);
         keep_ = eskStage1Keep(scores, heads_kv, n, w, config_.kernel, active);

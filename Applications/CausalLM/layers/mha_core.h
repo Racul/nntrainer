@@ -534,6 +534,8 @@ private:
   float epsilon;            /** to avoid overflow */
   unsigned int cache_index; /** idx of kv cache */
   causallm::ESKState esk_;  /** Optional EarlySelectKV of this layer. */
+
+  std::vector<float> esk_q_buf_; /** FP32 copy of an FP16 decode query. */
   std::vector<float> esk_route_q_, esk_in_q_, esk_mid_q_; /** rotated proxies */
 
   /**
